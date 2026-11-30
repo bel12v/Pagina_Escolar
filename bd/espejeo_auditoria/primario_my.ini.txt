@@ -1,0 +1,12 @@
+# Agregar este bloque en C:\xampp\mysql\bin\my.ini, seccion [mysqld],
+# justo debajo de la linea "server-id =1". Despues: Stop / Start de MySQL en XAMPP.
+# ===== ESPEJEO - NODO PRIMARIO (replicacion semisincrona GTID) =====
+log_bin=mariadb-bin
+binlog_format=ROW
+log_slave_updates=ON
+gtid_strict_mode=ON
+rpl_semi_sync_master_enabled=ON
+rpl_semi_sync_slave_enabled=ON
+rpl_semi_sync_master_timeout=10000
+rpl_semi_sync_master_wait_point=AFTER_SYNC
+# ===== FIN ESPEJEO =====
