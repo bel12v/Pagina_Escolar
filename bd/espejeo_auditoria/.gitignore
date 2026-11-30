@@ -1,0 +1,4 @@
+# Archivos que se generan al ejecutar la practica (no se versionan)
+espejo/data/
+logs/
+capturas/
