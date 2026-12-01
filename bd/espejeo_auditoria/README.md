@@ -14,6 +14,8 @@ Práctica de Tópicos de Bases de Datos: **espejeo** con replicación semisíncr
 | `sql/02_vincular_ESPEJO.sql` | `CHANGE MASTER` del espejo al primario por GTID |
 | `sql/03_auditoria_PRIMARIO.sql` | Tabla `bitacora_cambios` y los 5 disparadores |
 | `sql/04_pruebas_auditoria_PRIMARIO.sql` | Pruebas de INSERT / UPDATE / DELETE (dejan los datos igual) |
+| `INSTALAR_ESPEJO.bat` + `instalar_espejo.ps1` | **Solo espejo, todo automático** (copia, `my.ini`, phpMyAdmin, espejo). Ver `INSTRUCCIONES_DEMO.md` |
+| `INSTRUCCIONES_DEMO.md` | Pasos para un compañero: git, instalación con doble clic y guion de la demo |
 | `implementar.ps1` + `IMPLEMENTAR.bat` | Ejecuta todo en orden y guarda capturas de evidencia |
 | `iniciar_espejo.bat` / `detener_espejo.bat` | Prender y apagar el espejo |
 | `phpmyadmin_servidor_espejo.txt` | (Opcional) registrar el espejo en phpMyAdmin |
