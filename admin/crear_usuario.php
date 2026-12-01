@@ -1,97 +1,186 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'admin') { 
-    header("Location: ../login.php"); 
-    exit(); 
-}
-require_once '../config/db.php';
+require_once __DIR__ . '/_personas.php';
+$admin = require_role('admin');
 
-$mensaje = '';
-if($_SERVER['REQUEST_METHOD'] == 'POST') {
-    $stmt = $pdo->prepare("INSERT INTO usuarios (nombre, apellido, email, password, rol, estado) VALUES (?, ?, ?, MD5(?), ?, 'vigente')");
-    if($stmt->execute([$_POST['nombre'], $_POST['apellido'], $_POST['email'], $_POST['password'], $_POST['rol']])) {
-        $mensaje = "✅ Usuario creado exitosamente";
-    } else {
-        $mensaje = "❌ Error al crear usuario";
+$grupos = personas_grupos($pdo);
+$rolInicial = $_GET['rol'] ?? 'alumno';
+$v = [
+    'nombre' => '', 'apellido' => '', 'email' => '', 'telefono' => '', 'fecha_nacimiento' => '',
+    'rol' => array_key_exists($rolInicial, ROLES) ? $rolInicial : 'alumno',
+    'matricula' => '', 'grado' => PERSONAS_GRADOS[0], 'grupo_id' => '', 'especialidad' => '',
+];
+$errores = [];
+
+if (is_post()) {
+    csrf_verify();
+    [$d, $errores] = personas_validar_basicos($_POST);
+    $rol = input_str('rol');
+    $matricula = strtoupper(input_str('matricula'));
+    $grado = input_str('grado');
+    $grupoId = input_int('grupo_id');
+    $especialidad = input_str('especialidad');
+    $password = personas_validar_password($_POST['password'] ?? '', $_POST['password_confirm'] ?? '', true, $errores);
+
+    $v = array_merge($v, $d, [
+        'telefono' => (string)$d['telefono'], 'fecha_nacimiento' => (string)$d['fecha_nacimiento'],
+        'rol' => $rol, 'matricula' => $matricula, 'grado' => $grado, 'grupo_id' => $grupoId, 'especialidad' => $especialidad,
+    ]);
+
+    if (!array_key_exists($rol, ROLES)) $errores[] = 'Selecciona un rol válido.';
+    if (!$errores && personas_email_existe($pdo, $d['email'])) $errores[] = 'Ya existe un usuario con el correo ' . $d['email'] . '.';
+    if ($rol === 'alumno') {
+        if ($matricula !== '' && !personas_matricula_valida($matricula)) $errores[] = 'La matrícula solo puede tener letras, números y guiones (3 a 20 caracteres).';
+        elseif ($matricula !== '' && personas_matricula_existe($pdo, $matricula)) $errores[] = "La matrícula $matricula ya está asignada a otro alumno.";
+        if (!in_array($grado, PERSONAS_GRADOS, true)) $errores[] = 'Selecciona un grado válido.';
+        if ($grupoId !== null && !isset($grupos[$grupoId])) $errores[] = 'El grupo seleccionado no existe.';
+    }
+    if ($rol === 'docente' && mb_strlen($especialidad) > 100) $errores[] = 'La especialidad no puede pasar de 100 caracteres.';
+
+    if (!$errores) {
+        try {
+            $pdo->beginTransaction();
+            $pdo->prepare("INSERT INTO usuarios (nombre, apellido, fecha_nacimiento, email, password, telefono, rol, estado, foto)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 'vigente', 'default.jpg')")
+                ->execute([$d['nombre'], $d['apellido'], $d['fecha_nacimiento'], $d['email'], hash_password($password), $d['telefono'], $rol]);
+            $nuevoId = (int)$pdo->lastInsertId();
+
+            if ($rol === 'alumno') {
+                $pdo->prepare('INSERT INTO alumnos (id, matricula, grado, grupo_id) VALUES (?, ?, ?, ?)')
+                    ->execute([$nuevoId, $matricula !== '' ? $matricula : personas_generar_matricula($pdo, $nuevoId), $grado, $grupoId]);
+            } elseif ($rol === 'docente') {
+                $pdo->prepare('INSERT INTO maestros (id, especialidad) VALUES (?, ?)')
+                    ->execute([$nuevoId, $especialidad !== '' ? $especialidad : null]);
+            }
+            $pdo->commit();
+
+            $nombre = $d['nombre'] . ' ' . $d['apellido'];
+            if ($rol === 'alumno') {
+                $m = $pdo->prepare('SELECT matricula FROM alumnos WHERE id = ?');
+                $m->execute([$nuevoId]);
+                flash('success', "Se creó el alumno $nombre con matrícula " . $m->fetchColumn() . '.');
+                redirect('admin/gestion_alumnos.php');
+            }
+            flash('success', 'Se creó el usuario ' . $nombre . ' (' . ROLES[$rol] . ').');
+            redirect($rol === 'docente' ? 'admin/gestion_maestros.php' : 'admin/gestion_usuarios.php');
+        } catch (PDOException $ex) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            if (!personas_es_duplicado($ex)) throw $ex;
+            $errores[] = str_contains($ex->getMessage(), 'matricula')
+                ? 'La matrícula ya está asignada a otro alumno.'
+                : 'Ya existe un usuario con ese correo electrónico.';
+        }
     }
 }
+
+$volver = match ($v['rol']) { 'alumno' => 'admin/gestion_alumnos.php', 'docente' => 'admin/gestion_maestros.php', default => 'admin/gestion_usuarios.php' };
+
+layout_start('Nuevo usuario', match ($v['rol']) { 'alumno' => 'alumnos', 'docente' => 'maestros', default => 'usuarios' }, [
+    'subtitle' => 'Registra un administrador, docente o alumno',
+    'actions'  => '<a class="btn btn-secondary" href="' . e(base_url($volver)) . '">' . icon('arrow-left') . 'Volver</a>',
+    'styles'   => ['css/personas.css'],
+]);
+echo personas_errores($errores);
 ?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Crear Usuario</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        .sidebar { width: 280px; background: white; border-right: 1px solid #e0e0e0; position: fixed; height: 100vh; }
-        .sidebar-header { padding: 24px; text-align: center; border-bottom: 1px solid #e0e0e0; }
-        .logo-img { height: 50px; width: auto; margin-bottom: 10px; }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.25rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.75rem; }
-        .sidebar-nav { padding: 16px 12px; }
-        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #404040; text-decoration: none; border-radius: 8px; }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer { padding: 16px; border-top: 1px solid #e0e0e0; position: absolute; bottom: 0; width: 100%; }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .main-content { margin-left: 280px; padding: 24px; }
-        .top-bar { margin-bottom: 24px; }
-        .top-bar h1 { font-size: 1.5rem; }
-        .btn-primary { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-block; }
-        .btn-secondary { background: #6c757d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-block; }
-        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-        .form-group { margin-bottom: 16px; }
-        .form-group label { display: block; margin-bottom: 6px; font-weight: 500; }
-        .form-group input, .form-group select { width: 100%; padding: 10px; border: 1px solid #d4d4d4; border-radius: 8px; }
-        .alert-success { background: #e8f5e9; color: #2e7d32; padding: 12px; border-radius: 8px; margin-bottom: 20px; }
-        @media (max-width: 768px) { .sidebar { width: 80px; } .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; } .logo-img { display: none; } .main-content { margin-left: 80px; } }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <aside class="sidebar">
-        <div class="sidebar-header">
-            <img src="../assets/images/logo.jpeg" alt="COBACH BC" class="logo-img" onerror="this.src='https://placehold.co/50x50/2c5f2d/white?text=COBACH'">
-            <p>Administrador</p>
-        </div>
-        <nav class="sidebar-nav">
-    <a href="index.php" class="nav-item">🏠 Inicio</a>
-    <a href="crear_usuario.php" class="nav-item active">➕ Crear Usuario</a>
-    <a href="gestion_usuarios.php" class="nav-item">👥 Usuarios</a>
-    <a href="gestion_alumnos.php" class="nav-item">👨‍🎓 Alumnos</a>
-    <a href="gestion_maestros.php" class="nav-item">👨‍🏫 Maestros</a>
-    <a href="materias.php" class="nav-item">📚 Materias</a>
-    <a href="grupos.php" class="nav-item">👥 Grupos</a>
-    <a href="asignar_materias.php" class="nav-item">📋 Asignar Materias</a>
-    <a href="inscribir_alumnos.php" class="nav-item">✏️ Inscribir Alumnos</a>
-    <a href="horario_alumno.php" class="nav-item">📅 Horario Alumnos</a>
-    <a href="reinscripciones.php" class="nav-item">💰 Reinscripciones</a>
-    <a href="reportes.php" class="nav-item">📄 Reportes</a>
-</nav>
-        <div class="sidebar-footer">
-            <div class="user-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="user-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div><p><?php echo $_SESSION['nombre']; ?></p><a href="../logout.php" style="color:#f44336;">Cerrar Sesión</a></div>
+<form method="post" class="card" id="form-usuario" autocomplete="off">
+    <?= csrf_field() ?>
+    <div class="card-header"><div><h2>Datos generales</h2><p>Todos los campos con * son obligatorios</p></div></div>
+    <div class="card-body">
+        <div class="form-grid">
+            <div class="field">
+                <label for="rol">Rol *</label>
+                <select class="select" id="rol" name="rol" required>
+                    <?= personas_options(ROLES, $v['rol']) ?>
+                </select>
+            </div>
+            <div class="field"></div>
+            <div class="field">
+                <label for="nombre">Nombre *</label>
+                <input class="input" id="nombre" name="nombre" maxlength="100" required value="<?= e($v['nombre']) ?>">
+            </div>
+            <div class="field">
+                <label for="apellido">Apellido *</label>
+                <input class="input" id="apellido" name="apellido" maxlength="100" required value="<?= e($v['apellido']) ?>">
+            </div>
+            <div class="field">
+                <label for="email">Correo electrónico *</label>
+                <input class="input" type="email" id="email" name="email" maxlength="100" required value="<?= e($v['email']) ?>">
+                <span class="hint">Con este correo iniciará sesión.</span>
+            </div>
+            <div class="field">
+                <label for="telefono">Teléfono</label>
+                <input class="input" type="tel" id="telefono" name="telefono" maxlength="20" value="<?= e($v['telefono']) ?>">
+            </div>
+            <div class="field">
+                <label for="fecha_nacimiento">Fecha de nacimiento</label>
+                <input class="input" type="date" id="fecha_nacimiento" name="fecha_nacimiento" max="<?= e(date('Y-m-d')) ?>" value="<?= e($v['fecha_nacimiento']) ?>">
             </div>
         </div>
-    </aside>
-    <main class="main-content">
-        <div class="top-bar"><h1>➕ Crear Usuario</h1></div>
-        <?php if($mensaje): ?><div class="alert-success"><?php echo $mensaje; ?></div><?php endif; ?>
-        <div class="card">
-            <form method="POST">
-                <div class="form-group"><label>Nombre:</label><input type="text" name="nombre" required></div>
-                <div class="form-group"><label>Apellido:</label><input type="text" name="apellido"></div>
-                <div class="form-group"><label>Email:</label><input type="email" name="email" required></div>
-                <div class="form-group"><label>Contraseña:</label><input type="password" name="password" required></div>
-                <div class="form-group"><label>Rol:</label><select name="rol"><option value="admin">Administrador</option><option value="docente">Docente</option><option value="alumno">Alumno</option></select></div>
-                <button type="submit" class="btn-primary">✅ Crear Usuario</button>
-                <a href="gestion_usuarios.php" class="btn-secondary">← Volver</a>
-            </form>
+    </div>
+
+    <div data-rol-seccion="alumno" class="personas-seccion">
+        <div class="card-header"><div><h2>Datos del alumno</h2></div></div>
+        <div class="card-body">
+            <div class="form-grid">
+                <div class="field">
+                    <label for="matricula">Matrícula</label>
+                    <input class="input" id="matricula" name="matricula" maxlength="20" pattern="[A-Za-z0-9\-]{3,20}" value="<?= e($v['matricula']) ?>" placeholder="Automática">
+                    <span class="hint">Déjala en blanco para generarla (COB<?= e(date('Y')) ?> + número).</span>
+                </div>
+                <div class="field">
+                    <label for="grado">Grado</label>
+                    <select class="select" id="grado" name="grado"><?= personas_options(personas_opciones_grado(null), $v['grado']) ?></select>
+                </div>
+                <div class="field">
+                    <label for="grupo_id">Grupo</label>
+                    <select class="select" id="grupo_id" name="grupo_id"><?= personas_options($grupos, $v['grupo_id'], 'Sin grupo') ?></select>
+                </div>
+            </div>
         </div>
-    </main>
-</div>
-</body>
-</html>
+    </div>
+
+    <div data-rol-seccion="docente" class="personas-seccion">
+        <div class="card-header"><div><h2>Datos del docente</h2></div></div>
+        <div class="card-body">
+            <div class="form-grid">
+                <div class="field full">
+                    <label for="especialidad">Especialidad</label>
+                    <input class="input" id="especialidad" name="especialidad" maxlength="100" value="<?= e($v['especialidad']) ?>" placeholder="Ej. Matemáticas y Física">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="card-header sep"><div><h2>Acceso</h2></div></div>
+    <div class="card-body">
+        <div class="form-grid">
+            <div class="field">
+                <label for="password">Contraseña *</label>
+                <input class="input" type="password" id="password" name="password" minlength="<?= PERSONAS_MIN_PASSWORD ?>" maxlength="72" required autocomplete="new-password">
+                <span class="hint">Mínimo <?= PERSONAS_MIN_PASSWORD ?> caracteres.</span>
+            </div>
+            <div class="field">
+                <label for="password_confirm">Confirmar contraseña *</label>
+                <input class="input" type="password" id="password_confirm" name="password_confirm" minlength="<?= PERSONAS_MIN_PASSWORD ?>" maxlength="72" required autocomplete="new-password">
+            </div>
+        </div>
+    </div>
+    <div class="card-footer">
+        <a class="btn btn-ghost" href="<?= e(base_url($volver)) ?>">Cancelar</a>
+        <button type="submit" class="btn btn-primary"><?= icon('user-plus') ?>Crear usuario</button>
+    </div>
+</form>
+<script>
+(function () {
+    var rol = document.getElementById('rol');
+    function actualizar() {
+        document.querySelectorAll('[data-rol-seccion]').forEach(function (s) {
+            var activo = s.getAttribute('data-rol-seccion') === rol.value;
+            s.hidden = !activo;
+            s.querySelectorAll('input, select').forEach(function (el) { el.disabled = !activo; });
+        });
+    }
+    rol.addEventListener('change', actualizar);
+    actualizar();
+})();
+</script>
+<?php layout_end(); ?>

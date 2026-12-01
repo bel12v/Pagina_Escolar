@@ -1,219 +1,254 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'admin') { header("Location: ../login.php"); exit(); }
-require_once '../config/db.php';
+require_once __DIR__ . '/../includes/layout.php';
+require_role('admin');
 
-// ==========================================
-// EXPORTAR A EXCEL
-// ==========================================
-if(isset($_GET['export_excel'])) {
-    header('Content-Type: application/vnd.ms-excel');
-    header('Content-Disposition: attachment; filename="reporte_usuarios_' . date('Y-m-d_H-i-s') . '.xls"');
-    
-    echo '<html><head><meta charset="UTF-8"></head><body>';
-    echo '<table border="1">';
-    echo '<tr><th>ID</th><th>Nombre</th><th>Apellido</th><th>Email</th><th>Teléfono</th><th>Rol</th><th>Estado</th><th>Fecha Registro</th></tr>';
-    
-    $usuarios = $pdo->query("SELECT * FROM usuarios ORDER BY id");
-    foreach($usuarios as $u) {
-        echo '<tr>';
-        echo '<td>' . $u['id'] . '</td>';
-        echo '<td>' . htmlspecialchars($u['nombre']) . '</td>';
-        echo '<td>' . htmlspecialchars($u['apellido'] ?? '') . '</td>';
-        echo '<td>' . htmlspecialchars($u['email']) . '</td>';
-        echo '<td>' . ($u['telefono'] ?? '') . '</td>';
-        echo '<td>' . $u['rol'] . '</td>';
-        echo '<td>' . $u['estado'] . '</td>';
-        echo '<td>' . $u['fecha_registro'] . '</td>';
-        echo '</tr>';
+/**
+ * Catálogo de reportes. Cada uno devuelve:
+ *   ['titulo', 'descripcion', 'columnas' => [..], 'alinear' => [indice => 'right'], 'filas' => [[..]], 'totales' => [..]|null]
+ * Las filas ya vienen sin duplicados (consultas agrupadas o claves únicas).
+ */
+const REPORTES = [
+    'usuarios'        => 'Usuarios por rol',
+    'grupos'          => 'Alumnos por grupo',
+    'reinscripciones' => 'Reinscripciones',
+    'calificaciones'  => 'Calificaciones',
+    'listado'         => 'Listado de usuarios',
+];
+
+function reporte(PDO $pdo, string $clave): array
+{
+    switch ($clave) {
+        case 'usuarios':
+            $filas = [];
+            $tot = [0, 0, 0];
+            $st = $pdo->query("
+                SELECT rol, SUM(estado = 'vigente') AS vigentes, SUM(estado = 'inactivo') AS inactivos, COUNT(*) AS total
+                FROM usuarios GROUP BY rol ORDER BY FIELD(rol, 'admin', 'docente', 'alumno')");
+            foreach ($st as $r) {
+                $filas[] = [ROLES[$r['rol']] ?? $r['rol'], (int)$r['vigentes'], (int)$r['inactivos'], (int)$r['total']];
+                $tot[0] += $r['vigentes']; $tot[1] += $r['inactivos']; $tot[2] += $r['total'];
+            }
+            return ['titulo' => 'Usuarios por rol y estado', 'descripcion' => 'Cuentas registradas en el sistema.',
+                'columnas' => ['Rol', 'Vigentes', 'Inactivos', 'Total'], 'alinear' => [1 => 'right', 2 => 'right', 3 => 'right'],
+                'filas' => $filas, 'totales' => ['Total', ...$tot]];
+
+        case 'grupos':
+            $filas = [];
+            $tot = [0, 0, 0];
+            $st = $pdo->query("
+                SELECT g.nombre, g.grado, g.salon,
+                       SUM(u.estado = 'vigente') AS vigentes, SUM(u.estado = 'inactivo') AS inactivos,
+                       (SELECT COUNT(DISTINCT gm.materia_id) FROM grupo_materias gm WHERE gm.grupo_id = g.id) AS materias
+                FROM grupos g
+                LEFT JOIN alumnos a ON a.grupo_id = g.id
+                LEFT JOIN usuarios u ON u.id = a.id
+                GROUP BY g.id, g.nombre, g.grado, g.salon
+                ORDER BY g.grado, g.nombre");
+            foreach ($st as $r) {
+                $filas[] = [$r['nombre'], $r['grado'] ?? '', $r['salon'] ?? '', (int)$r['materias'], (int)$r['vigentes'], (int)$r['inactivos']];
+                $tot[0] += $r['vigentes']; $tot[1] += $r['inactivos'];
+            }
+            $sin = $pdo->query("
+                SELECT SUM(u.estado = 'vigente') AS vigentes, SUM(u.estado = 'inactivo') AS inactivos
+                FROM alumnos a JOIN usuarios u ON u.id = a.id WHERE a.grupo_id IS NULL")->fetch();
+            if ((int)$sin['vigentes'] + (int)$sin['inactivos'] > 0) {
+                $filas[] = ['Sin grupo', '', '', 0, (int)$sin['vigentes'], (int)$sin['inactivos']];
+                $tot[0] += $sin['vigentes']; $tot[1] += $sin['inactivos'];
+            }
+            return ['titulo' => 'Alumnos por grupo', 'descripcion' => 'Alumnos vigentes e inactivos por grupo y materias que imparte cada grupo.',
+                'columnas' => ['Grupo', 'Grado', 'Salón', 'Materias', 'Alumnos vigentes', 'Alumnos inactivos'],
+                'alinear' => [3 => 'right', 4 => 'right', 5 => 'right'],
+                'filas' => $filas, 'totales' => ['Total', '', '', '', (int)$tot[0], (int)$tot[1]]];
+
+        case 'reinscripciones':
+            $filas = [];
+            $totN = 0; $totM = 0.0;
+            $st = $pdo->query("
+                SELECT COALESCE(p.nombre, 'Sin periodo') AS periodo, r.estado, COUNT(*) AS solicitudes, SUM(r.monto) AS monto
+                FROM reinscripciones r
+                LEFT JOIN periodos_inscripcion p ON p.id = r.periodo_id
+                GROUP BY r.periodo_id, p.nombre, p.fecha_inicio, r.estado
+                ORDER BY p.fecha_inicio DESC, FIELD(r.estado, 'pagado', 'pendiente', 'cancelado')");
+            foreach ($st as $r) {
+                $filas[] = [$r['periodo'], ucfirst((string)$r['estado']), (int)$r['solicitudes'], dinero($r['monto'])];
+                $totN += $r['solicitudes'];
+                if ($r['estado'] === 'pagado') $totM += (float)$r['monto'];
+            }
+            return ['titulo' => 'Reinscripciones por periodo y estado', 'descripcion' => 'Número de solicitudes y montos. El total cobrado considera solo las pagadas.',
+                'columnas' => ['Periodo', 'Estado', 'Solicitudes', 'Monto'], 'alinear' => [2 => 'right', 3 => 'right'],
+                'filas' => $filas, 'totales' => ['Total', 'Cobrado (pagadas)', $totN, dinero($totM)]];
+
+        case 'calificaciones':
+            // Calificaciones por unidad de cada alumno en cada materia
+            $notas = [];
+            foreach ($pdo->query('SELECT alumno_id, materia_id, calificacion FROM calificaciones') as $c) {
+                $notas[$c['alumno_id']][$c['materia_id']][] = $c['calificacion'];
+            }
+            $st = $pdo->query("
+                SELECT am.alumno_id, am.materia_id, g.nombre AS grupo, m.nombre AS materia
+                FROM alumno_materias am
+                JOIN grupos g ON g.id = am.grupo_id
+                JOIN materias m ON m.id = am.materia_id
+                ORDER BY g.nombre, m.nombre");
+            $agr = [];
+            foreach ($st as $r) {
+                $k = $r['grupo'] . "\0" . $r['materia'];
+                $agr[$k] ??= ['grupo' => $r['grupo'], 'materia' => $r['materia'], 'inscritos' => 0, 'proms' => [], 'aprob' => 0, 'reprob' => 0];
+                $agr[$k]['inscritos']++;
+                $p = promedio($notas[$r['alumno_id']][$r['materia_id']] ?? []);   // solo unidades capturadas
+                if ($p !== null) {
+                    $agr[$k]['proms'][] = $p;
+                    $p >= CALIFICACION_APROBATORIA ? $agr[$k]['aprob']++ : $agr[$k]['reprob']++;
+                }
+            }
+            $filas = [];
+            foreach ($agr as $a) {
+                $prom = promedio($a['proms']);
+                $filas[] = [$a['grupo'], $a['materia'], $a['inscritos'], count($a['proms']),
+                    $prom === null ? '—' : number_format($prom, 2), $a['aprob'], $a['reprob']];
+            }
+            return ['titulo' => 'Calificaciones por grupo y materia', 'descripcion' => 'Promedio del grupo calculado con las unidades capturadas de cada alumno. Aprobatoria: ' . number_format(CALIFICACION_APROBATORIA, 1) . '.',
+                'columnas' => ['Grupo', 'Materia', 'Inscritos', 'Con calificación', 'Promedio', 'Aprobados', 'Reprobados'],
+                'alinear' => [2 => 'right', 3 => 'right', 4 => 'right', 5 => 'right', 6 => 'right'],
+                'filas' => $filas, 'totales' => null];
+
+        case 'listado':
+        default:
+            $filas = [];
+            $st = $pdo->query('SELECT id, nombre, apellido, email, telefono, rol, estado, fecha_registro FROM usuarios ORDER BY rol, apellido, nombre');
+            foreach ($st as $u) {
+                $filas[] = [(int)$u['id'], trim($u['nombre'] . ' ' . $u['apellido']), $u['email'], $u['telefono'] ?? '',
+                    ROLES[$u['rol']] ?? $u['rol'], ucfirst((string)$u['estado']), fecha($u['fecha_registro'])];
+            }
+            return ['titulo' => 'Listado de usuarios', 'descripcion' => 'Todas las cuentas del sistema (sin contraseñas).',
+                'columnas' => ['ID', 'Nombre', 'Correo', 'Teléfono', 'Rol', 'Estado', 'Registro'], 'alinear' => [0 => 'right'],
+                'filas' => $filas, 'totales' => null];
     }
-    echo '</table>';
-    echo '</body></html>';
-    exit();
 }
 
-// ==========================================
-// VISTA PRINCIPAL
-// ==========================================
-$total_usuarios = $pdo->query("SELECT COUNT(*) FROM usuarios")->fetchColumn();
-$total_admin = $pdo->query("SELECT COUNT(*) FROM usuarios WHERE rol = 'admin'")->fetchColumn();
-$total_docentes = $pdo->query("SELECT COUNT(*) FROM usuarios WHERE rol = 'docente'")->fetchColumn();
-$total_alumnos = $pdo->query("SELECT COUNT(*) FROM usuarios WHERE rol = 'alumno'")->fetchColumn();
-$total_activos = $pdo->query("SELECT COUNT(*) FROM usuarios WHERE estado = 'vigente'")->fetchColumn();
-$total_inactivos = $pdo->query("SELECT COUNT(*) FROM usuarios WHERE estado = 'inactivo'")->fetchColumn();
+$clave = (string)($_GET['r'] ?? 'usuarios');
+if (!isset(REPORTES[$clave])) $clave = 'usuarios';
+$rep = reporte($pdo, $clave);
+$nombreArchivo = 'reporte_' . $clave . '_' . date('Y-m-d');
 
-$reinscripciones_pendientes = $pdo->query("SELECT COUNT(*) FROM reinscripciones WHERE estado = 'pendiente'")->fetchColumn();
-$reinscripciones_pagadas = $pdo->query("SELECT COUNT(*) FROM reinscripciones WHERE estado = 'pagado'")->fetchColumn();
+// ---------- Exportar a Excel (CSV UTF-8 con BOM; se genera en memoria, sin archivos temporales) ----------
+if (($_GET['export'] ?? '') === 'csv') {
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="' . $nombreArchivo . '.csv"');
+    header('Cache-Control: no-store');
+    $out = fopen('php://output', 'w');
+    fwrite($out, "\xEF\xBB\xBF");
+    $limpiar = static function (array $fila): array {
+        // Evita que Excel interprete fórmulas (inyección CSV)
+        return array_map(static fn($v) => is_string($v) && preg_match('/^[=+\-@\t\r]/', $v) ? "'" . $v : $v, $fila);
+    };
+    fputcsv($out, $limpiar($rep['columnas']));
+    foreach ($rep['filas'] as $f) fputcsv($out, $limpiar($f));
+    if ($rep['totales']) fputcsv($out, $limpiar($rep['totales']));
+    fclose($out);
+    exit;
+}
 
-$ultimas_reinscripciones = $pdo->query("
-    SELECT r.*, u.nombre, u.apellido, u.email 
-    FROM reinscripciones r
-    JOIN usuarios u ON r.alumno_id = u.id
-    ORDER BY r.fecha_solicitud DESC LIMIT 10
-")->fetchAll();
-?>
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <title>Reportes - COBACH BC</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        .sidebar { width: 280px; background: white; border-right: 1px solid #e0e0e0; position: fixed; height: 100vh; }
-        .sidebar-header { padding: 24px; text-align: center; border-bottom: 1px solid #e0e0e0; }
-        .logo-img { height: 50px; width: auto; margin-bottom: 10px; }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.25rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.75rem; }
-        .sidebar-nav { padding: 16px 12px; }
-        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #404040; text-decoration: none; border-radius: 8px; }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer { padding: 16px; border-top: 1px solid #e0e0e0; position: absolute; bottom: 0; width: 100%; }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .main-content { margin-left: 280px; padding: 24px; }
-        .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 15px; }
-        .top-bar h1 { font-size: 1.5rem; }
-        .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 20px; margin-bottom: 24px; }
-        .stat-card { background: white; padding: 20px; border-radius: 12px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-        .stat-number { font-size: 32px; font-weight: bold; color: #2c5f2d; }
-        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px; }
-        .btn-export { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-block; margin-right: 10px; }
-        .btn-excel { background: #1e5620; }
-        .btn-pdf { background: #c62828; }
-        .btn-print { background: #1565c0; }
+/** Tabla HTML del reporte (se usa en la página y en el PDF). */
+function tabla_reporte(array $rep, string $clase = 'table'): string
+{
+    $al = static fn(int $i) => ($rep['alinear'][$i] ?? '') === 'right' ? ' class="text-right" style="text-align:right"' : '';
+    $h = '<table class="' . e($clase) . '"><thead><tr>';
+    foreach ($rep['columnas'] as $i => $c) $h .= '<th' . $al($i) . '>' . e($c) . '</th>';
+    $h .= '</tr></thead><tbody>';
+    if (!$rep['filas']) {
+        $h .= '<tr><td colspan="' . count($rep['columnas']) . '" class="text-center muted">Sin datos</td></tr>';
+    }
+    foreach ($rep['filas'] as $f) {
+        $h .= '<tr>';
+        foreach ($f as $i => $v) $h .= '<td' . $al($i) . '>' . e($v) . '</td>';
+        $h .= '</tr>';
+    }
+    $h .= '</tbody>';
+    if ($rep['totales']) {
+        $h .= '<tfoot><tr>';
+        foreach ($rep['totales'] as $i => $v) $h .= '<td' . $al($i) . '>' . e($v) . '</td>';
+        $h .= '</tr></tfoot>';
+    }
+    return $h . '</table>';
+}
+
+// ---------- Exportar a PDF (dompdf; se envía directo al navegador) ----------
+if (($_GET['export'] ?? '') === 'pdf') {
+    require_once APP_ROOT . '/libraries/dompdf/dompdf/autoload.inc.php';
+    $tmp = sys_get_temp_dir() . '/cobach_dompdf';
+    if (!is_dir($tmp)) @mkdir($tmp, 0700, true);
+    $opciones = new Dompdf\Options();
+    $opciones->set('isRemoteEnabled', false);
+    $opciones->set('tempDir', $tmp);
+    $opciones->set('fontCache', is_dir($tmp) ? $tmp : sys_get_temp_dir());
+    $opciones->set('defaultFont', 'DejaVu Sans');
+    $pdf = new Dompdf\Dompdf($opciones);
+    $html = '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><style>
+        body { font-family: "DejaVu Sans", sans-serif; font-size: 10px; color: #111827; }
+        h1 { font-size: 16px; margin: 0 0 2px; color: #1f5f35; }
+        p { margin: 0 0 10px; color: #4b5563; }
         table { width: 100%; border-collapse: collapse; }
-        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0; }
-        th { background: #f5f5f5; font-weight: 600; }
-        .badge { display: inline-block; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-        .badge-pendiente { background: #fff3e0; color: #f57c00; }
-        .badge-pagado { background: #e8f5e9; color: #2e7d32; }
-        @media print {
-            .sidebar, .top-bar div, .sidebar-footer, .btn-export { display: none; }
-            .main-content { margin-left: 0; padding: 0; }
-            .card { box-shadow: none; border: 1px solid #ddd; page-break-inside: avoid; }
-            body { background: white; }
-        }
-        @media (max-width: 768px) { .sidebar { width: 80px; } .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; } .logo-img { display: none; } .main-content { margin-left: 80px; } }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <aside class="sidebar">
-        <div class="sidebar-header">
-            <img src="../assets/images/logo.jpeg" alt="COBACH BC" class="logo-img" onerror="this.src='https://placehold.co/50x50/2c5f2d/white?text=COBACH'">
-            <p>Administrador</p>
-        </div>
-        <nav class="sidebar-nav">
-    <a href="index.php" class="nav-item">🏠 Inicio</a>
-    <a href="crear_usuario.php" class="nav-item">➕ Crear Usuario</a>
-    <a href="gestion_usuarios.php" class="nav-item">👥 Usuarios</a>
-    <a href="gestion_alumnos.php" class="nav-item">👨‍🎓 Alumnos</a>
-    <a href="gestion_maestros.php" class="nav-item">👨‍🏫 Maestros</a>
-    <a href="materias.php" class="nav-item">📚 Materias</a>
-    <a href="grupos.php" class="nav-item">👥 Grupos</a>
-    <a href="asignar_materias.php" class="nav-item">📋 Asignar Materias</a>
-    <a href="inscribir_alumnos.php" class="nav-item">✏️ Inscribir Alumnos</a>
-    <a href="horario_alumno.php" class="nav-item">📅 Horario Alumnos</a>
-    <a href="reinscripciones.php" class="nav-item">💰 Reinscripciones</a>
-    <a href="reportes.php" class="nav-item active">📄 Reportes</a>
-</nav>
-        <div class="sidebar-footer">
-            <div class="user-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="user-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div><p><?php echo $_SESSION['nombre']; ?></p><a href="../logout.php" style="color:#f44336;">Cerrar Sesión</a></div>
-            </div>
-        </div>
-    </aside>
-    <main class="main-content" id="reporteContent">
-        <div class="top-bar">
-            <h1>📄 Reportes Estadísticos</h1>
-            <div>
-                <a href="?export_excel=1" class="btn-export btn-excel">📊 Exportar a Excel</a>
-                <button class="btn-export btn-pdf" onclick="guardarComoPDF()">📄 Exportar a PDF</button>
-                <button class="btn-export btn-print" onclick="window.print()">🖨️ Imprimir</button>
-            </div>
-        </div>
-        
-        <div class="stats">
-            <div class="stat-card"><div class="stat-number"><?php echo $total_usuarios; ?></div><p>Total Usuarios</p></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $total_admin; ?></div><p>Administradores</p></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $total_docentes; ?></div><p>Maestros</p></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $total_alumnos; ?></div><p>Alumnos</p></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $total_activos; ?></div><p>Usuarios Activos</p></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $total_inactivos; ?></div><p>Usuarios Inactivos</p></div>
-        </div>
+        th { background: #f3f4f6; text-align: left; font-size: 9px; text-transform: uppercase; }
+        th, td { border: 1px solid #d1d5db; padding: 5px 6px; }
+        tfoot td { font-weight: bold; background: #f9fafb; }
+        .pie { margin-top: 10px; font-size: 8px; color: #6b7280; }
+    </style></head><body>'
+        . '<h1>' . e(APP_NAME . ' - ' . $rep['titulo']) . '</h1>'
+        . '<p>' . e($rep['descripcion']) . '</p>'
+        . tabla_reporte($rep, '')
+        . '<div class="pie">Generado el ' . e(date('d/m/Y H:i')) . '</div></body></html>';
+    $pdf->loadHtml($html, 'UTF-8');
+    $pdf->setPaper('letter', count($rep['columnas']) > 5 ? 'landscape' : 'portrait');
+    $pdf->render();
+    $pdf->stream($nombreArchivo . '.pdf', ['Attachment' => true]);
+    exit;
+}
 
-        <div class="card">
-            <h3 style="margin-bottom: 15px;">💰 Estadísticas de Reinscripciones</h3>
-            <div style="display: flex; gap: 20px; flex-wrap: wrap;">
-                <div style="background: #fff3e0; padding: 15px; border-radius: 8px; flex: 1; text-align: center;">
-                    <div style="font-size: 28px; font-weight: bold; color: #f57c00;"><?php echo $reinscripciones_pendientes; ?></div>
-                    <p>Pagos Pendientes</p>
-                </div>
-                <div style="background: #e8f5e9; padding: 15px; border-radius: 8px; flex: 1; text-align: center;">
-                    <div style="font-size: 28px; font-weight: bold; color: #2e7d32;"><?php echo $reinscripciones_pagadas; ?></div>
-                    <p>Pagos Completados</p>
-                </div>
-            </div>
-        </div>
+// ---------- Vista ----------
+$c = $pdo->query("
+    SELECT (SELECT COUNT(*) FROM usuarios) AS usuarios,
+           (SELECT COUNT(*) FROM usuarios WHERE rol = 'alumno' AND estado = 'vigente') AS alumnos,
+           (SELECT COUNT(*) FROM usuarios WHERE rol = 'docente' AND estado = 'vigente') AS docentes,
+           (SELECT COUNT(*) FROM reinscripciones WHERE estado = 'pendiente') AS pendientes,
+           (SELECT COALESCE(SUM(monto), 0) FROM reinscripciones WHERE estado = 'pagado') AS cobrado
+")->fetch();
 
-        <?php if(!empty($ultimas_reinscripciones)): ?>
-        <div class="card">
-            <h3 style="margin-bottom: 15px;">📋 Últimas Reinscripciones</h3>
-            <div style="overflow-x: auto;">
-                <table>
-                    <thead><tr><th>ID</th><th>Alumno</th><th>Email</th><th>Monto</th><th>Fecha</th><th>Estado</th></thead>
-                    <tbody>
-                        <?php foreach($ultimas_reinscripciones as $r): ?>
-                        <tr>
-                            <td><?php echo $r['id']; ?></td>
-                            <td><?php echo htmlspecialchars($r['nombre'] . ' ' . $r['apellido']); ?></td>
-                            <td><?php echo htmlspecialchars($r['email']); ?></td>
-                            <td>$<?php echo number_format($r['monto'], 2); ?></td>
-                            <td><?php echo date('d/m/Y H:i', strtotime($r['fecha_solicitud'])); ?></td>
-                            <td><span class="badge badge-<?php echo $r['estado']; ?>"><?php echo ucfirst($r['estado']); ?></span></td>
-                        </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-        <?php endif; ?>
+$url = fn(array $q) => e(base_url('admin/reportes.php?' . http_build_query($q)));
 
-        <div class="card">
-            <h3 style="margin-bottom: 15px;">👥 Lista de Usuarios</h3>
-            <div style="overflow-x: auto;">
-                <table>
-                    <thead><tr><th>ID</th><th>Nombre</th><th>Email</th><th>Teléfono</th><th>Rol</th><th>Estado</th><th>Registro</th></thead>
-                    <tbody>
-                        <?php
-                        $usuarios = $pdo->query("SELECT id, nombre, apellido, email, telefono, rol, estado, fecha_registro FROM usuarios ORDER BY id");
-                        foreach($usuarios as $u): ?>
-                        <tr>
-                            <td><?php echo $u['id']; ?></td>
-                            <td><?php echo $u['nombre'] . ' ' . $u['apellido']; ?></td>
-                            <td><?php echo $u['email']; ?></td>
-                            <td><?php echo $u['telefono'] ?? '---'; ?></td>
-                            <td><?php echo $u['rol']; ?></td>
-                            <td><?php echo $u['estado']; ?></td>
-                            <td><?php echo date('d/m/Y', strtotime($u['fecha_registro'])); ?></td>
-                        </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </main>
+layout_start('Reportes', 'reportes', [
+    'subtitle' => 'Estadísticas del plantel para consultar, exportar o imprimir',
+    'actions'  => '<a class="btn btn-secondary" href="' . $url(['r' => $clave, 'export' => 'csv']) . '">' . icon('download') . 'Excel</a>'
+                . '<a class="btn btn-secondary" href="' . $url(['r' => $clave, 'export' => 'pdf']) . '">' . icon('file') . 'PDF</a>'
+                . '<button type="button" class="btn btn-primary" data-print>' . icon('printer') . 'Imprimir</button>',
+]);
+?>
+<div class="stats no-print">
+    <div class="stat"><div class="stat-icon"><?= icon('users') ?></div><div><div class="stat-value"><?= (int)$c['usuarios'] ?></div><div class="stat-label">Usuarios registrados</div></div></div>
+    <div class="stat"><div class="stat-icon"><?= icon('student') ?></div><div><div class="stat-value"><?= (int)$c['alumnos'] ?></div><div class="stat-label">Alumnos vigentes</div></div></div>
+    <div class="stat"><div class="stat-icon info"><?= icon('teacher') ?></div><div><div class="stat-value"><?= (int)$c['docentes'] ?></div><div class="stat-label">Docentes vigentes</div></div></div>
+    <div class="stat"><div class="stat-icon warning"><?= icon('wallet') ?></div><div><div class="stat-value"><?= (int)$c['pendientes'] ?></div><div class="stat-label">Pagos pendientes</div></div></div>
+    <div class="stat"><div class="stat-icon"><?= icon('receipt') ?></div><div><div class="stat-value"><?= e(dinero($c['cobrado'])) ?></div><div class="stat-label">Total cobrado</div></div></div>
 </div>
 
-<script>
-function guardarComoPDF() {
-    // Abrir la ventana de impresión del navegador
-    window.print();
-}
-</script>
-</body>
-</html>
+<nav class="tabs no-print" aria-label="Reportes">
+    <?php foreach (REPORTES as $k => $txt): ?>
+        <a class="tab<?= $k === $clave ? ' active' : '' ?>" href="<?= $url(['r' => $k]) ?>"<?= $k === $clave ? ' aria-current="page"' : '' ?>><?= e($txt) ?></a>
+    <?php endforeach; ?>
+</nav>
+
+<section class="card">
+    <div class="card-header">
+        <div><h2><?= icon('chart') ?> <?= e($rep['titulo']) ?></h2><p><?= e($rep['descripcion']) ?></p></div>
+        <span class="muted small"><?= count($rep['filas']) ?> fila(s) &middot; <?= e(date('d/m/Y H:i')) ?></span>
+    </div>
+    <?php if ($clave === 'listado'): ?>
+        <div class="card-body no-print">
+            <label class="input-icon"><?= icon('search') ?><input type="search" class="input" placeholder="Filtrar usuarios" data-filter="#tablaReporte" aria-label="Filtrar usuarios"></label>
+        </div>
+    <?php endif; ?>
+    <div class="table-wrap" id="tablaReporte">
+        <?= tabla_reporte($rep) ?>
+    </div>
+</section>
+<?php layout_end(); ?>

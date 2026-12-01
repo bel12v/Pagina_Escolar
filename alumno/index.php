@@ -1,524 +1,486 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'alumno') { 
-    header("Location: ../login.php"); 
-    exit(); 
+require_once __DIR__ . '/../includes/layout.php';
+require_once APP_ROOT . '/includes/reinscripcion.php';
+$user = require_role('alumno');
+$alumnoId = $user['id'];
+
+$paginas = [
+    'inicio'         => ['Inicio', 'Tu información escolar'],
+    'horario'        => ['Horario', 'Tus clases de la semana'],
+    'calificaciones' => ['Calificaciones', 'Calificaciones por unidad y promedio'],
+    'reinscripcion'  => ['Reinscripción', 'Elige tus materias del siguiente periodo'],
+    'recibos'        => ['Recibos', 'Historial de reinscripciones y fichas de pago'],
+];
+$pagina = $_GET['pagina'] ?? 'inicio';
+if (!is_string($pagina) || !isset($paginas[$pagina])) {
+    $pagina = 'inicio';
 }
-require_once '../config/db.php';
 
-$alumno_id = $_SESSION['user_id'];
+// ---------- Acciones (POST) ----------
+if (is_post()) {
+    csrf_verify();
+    $accion = input_str('accion');
+    if ($accion === 'guardar_reinscripcion') {
+        $ids = $_POST['materias'] ?? [];
+        if (!is_array($ids)) $ids = [];
+        try {
+            $existe = $pdo->prepare("SELECT 1 FROM alumnos WHERE id = ?");
+            $existe->execute([$alumnoId]);
+            if (!$existe->fetchColumn()) {
+                throw new ReinscripcionError('Tu expediente de alumno no está completo. Acude a control escolar.');
+            }
+            $res = ri_guardar_solicitud($pdo, $alumnoId, $ids);
+            flash('success', $res['nueva']
+                ? 'Tu solicitud de reinscripción quedó registrada. Descarga tu ficha y realiza el pago antes de la fecha límite.'
+                : 'Tu selección de materias se actualizó. El monto y la fecha límite de pago no cambian.');
+        } catch (Throwable $ex) {
+            flash('error', ri_mensaje_error($ex));
+        }
+    }
+    redirect('alumno/index.php?pagina=reinscripcion');
+}
 
-// Obtener información del alumno
-$stmt = $pdo->prepare("
-    SELECT u.*, a.matricula, a.grado, a.grupo_id
-    FROM usuarios u 
-    LEFT JOIN alumnos a ON u.id = a.id 
+// ---------- Datos comunes ----------
+$st = $pdo->prepare("
+    SELECT u.id, u.nombre, u.apellido, u.email, u.telefono, u.foto, u.fecha_nacimiento,
+           a.matricula, a.grado, a.grupo_id, g.nombre AS grupo, g.salon AS grupo_salon
+    FROM usuarios u
+    LEFT JOIN alumnos a ON a.id = u.id
+    LEFT JOIN grupos g ON g.id = a.grupo_id
     WHERE u.id = ?
 ");
-$stmt->execute([$alumno_id]);
-$alumno = $stmt->fetch();
+$st->execute([$alumnoId]);
+$alumno = $st->fetch();
 
-// Obtener materias del alumno con calificaciones
-$stmt = $pdo->prepare("
-    SELECT m.id, m.nombre, m.clave, g.nombre as grupo,
-           c1.calificacion as u1, c2.calificacion as u2, c3.calificacion as u3,
-           c4.calificacion as u4, c5.calificacion as u5, c6.calificacion as u6
-    FROM alumno_materias am
-    JOIN materias m ON am.materia_id = m.id
-    JOIN grupos g ON am.grupo_id = g.id
-    LEFT JOIN calificaciones c1 ON am.alumno_id = c1.alumno_id AND m.id = c1.materia_id AND c1.unidad = 1
-    LEFT JOIN calificaciones c2 ON am.alumno_id = c2.alumno_id AND m.id = c2.materia_id AND c2.unidad = 2
-    LEFT JOIN calificaciones c3 ON am.alumno_id = c3.alumno_id AND m.id = c3.materia_id AND c3.unidad = 3
-    LEFT JOIN calificaciones c4 ON am.alumno_id = c4.alumno_id AND m.id = c4.materia_id AND c4.unidad = 4
-    LEFT JOIN calificaciones c5 ON am.alumno_id = c5.alumno_id AND m.id = c5.materia_id AND c5.unidad = 5
-    LEFT JOIN calificaciones c6 ON am.alumno_id = c6.alumno_id AND m.id = c6.materia_id AND c6.unidad = 6
-    WHERE am.alumno_id = ?
-    ORDER BY m.nombre
-");
-$stmt->execute([$alumno_id]);
-$materias = $stmt->fetchAll();
-
-// Obtener horario del alumno
-$stmt = $pdo->prepare("
-    SELECT m.nombre as materia, gm.dia, gm.hora_inicio, gm.hora_fin, gm.salon,
-           CONCAT(ma.nombre, ' ', ma.apellido) as maestro
-    FROM alumno_materias am
-    JOIN grupo_materias gm ON am.materia_id = gm.materia_id AND am.grupo_id = gm.grupo_id
-    JOIN materias m ON gm.materia_id = m.id
-    JOIN usuarios ma ON gm.maestro_id = ma.id
-    WHERE am.alumno_id = ?
-    ORDER BY FIELD(gm.dia, 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes'), gm.hora_inicio
-");
-$stmt->execute([$alumno_id]);
-$horario = $stmt->fetchAll();
-
-// Obtener reinscripción
-$stmt = $pdo->prepare("
-    SELECT r.*, COUNT(rd.id) as total_materias
-    FROM reinscripciones r
-    LEFT JOIN reinscripciones_detalle rd ON r.id = rd.reinscripcion_id
-    WHERE r.alumno_id = ?
-    GROUP BY r.id
-    ORDER BY r.id DESC LIMIT 1
-");
-$stmt->execute([$alumno_id]);
-$reinscripcion = $stmt->fetch();
-
-// Calcular promedio general
-$promedio_general = 0;
-$total_materias = count($materias);
-foreach($materias as $m) {
-    $suma = ($m['u1'] ?? 0) + ($m['u2'] ?? 0) + ($m['u3'] ?? 0) + 
-            ($m['u4'] ?? 0) + ($m['u5'] ?? 0) + ($m['u6'] ?? 0);
-    $promedio_general += $suma / 6;
+/** Materias inscritas con calificaciones por unidad. */
+function alumno_materias(PDO $pdo, int $alumnoId): array
+{
+    $st = $pdo->prepare("
+        SELECT m.id, m.nombre, m.clave, g.nombre AS grupo,
+               MAX(CASE WHEN c.unidad = 1 THEN c.calificacion END) AS u1,
+               MAX(CASE WHEN c.unidad = 2 THEN c.calificacion END) AS u2,
+               MAX(CASE WHEN c.unidad = 3 THEN c.calificacion END) AS u3,
+               MAX(CASE WHEN c.unidad = 4 THEN c.calificacion END) AS u4,
+               MAX(CASE WHEN c.unidad = 5 THEN c.calificacion END) AS u5,
+               MAX(CASE WHEN c.unidad = 6 THEN c.calificacion END) AS u6
+        FROM alumno_materias am
+        JOIN materias m ON m.id = am.materia_id
+        LEFT JOIN grupos g ON g.id = am.grupo_id
+        LEFT JOIN calificaciones c ON c.alumno_id = am.alumno_id AND c.materia_id = am.materia_id
+        WHERE am.alumno_id = ?
+        GROUP BY am.id, m.id, m.nombre, m.clave, g.nombre
+        ORDER BY m.nombre
+    ");
+    $st->execute([$alumnoId]);
+    $filas = $st->fetchAll();
+    foreach ($filas as &$f) {
+        $notas = [$f['u1'], $f['u2'], $f['u3'], $f['u4'], $f['u5'], $f['u6']];
+        $f['promedio'] = promedio($notas);
+        $capturadas = count(array_filter($notas, static fn($n) => $n !== null));
+        if ($capturadas < 6) {
+            $f['estado'] = ['En curso', 'info'];
+        } elseif ($f['promedio'] >= CALIFICACION_APROBATORIA) {
+            $f['estado'] = ['Aprobado', 'success'];
+        } else {
+            $f['estado'] = ['Reprobado', 'danger'];
+        }
+    }
+    unset($f);
+    return $filas;
 }
-$promedio_general = $total_materias > 0 ? $promedio_general / $total_materias : 0;
 
-$pagina = $_GET['pagina'] ?? 'inicio';
-$monto_reinscripcion = 2500.00;
+function nota(mixed $n): string
+{
+    return $n === null ? '—' : number_format((float)$n, 1);
+}
 
-// Formatear fecha de nacimiento
-$fecha_nacimiento = !empty($alumno['fecha_nacimiento']) ? date('d/m/Y', strtotime($alumno['fecha_nacimiento'])) : 'No registrada';
-$fecha_registro = date('d/m/Y', strtotime($alumno['fecha_registro']));
-$bloqueado_hasta = !empty($alumno['bloqueado_hasta']) ? date('d/m/Y H:i', strtotime($alumno['bloqueado_hasta'])) : 'No bloqueado';
-?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Panel Alumno - COBACH BC</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f0f2f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        
-        /* Sidebar */
-        .sidebar {
-            width: 280px;
-            background: white;
-            border-right: 1px solid #e0e0e0;
-            position: fixed;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-        .sidebar-header {
-            padding: 20px;
-            text-align: center;
-            border-bottom: 1px solid #e0e0e0;
-        }
-        .logo-img {
-            width: 100%;
-            max-height: 60px;
-            object-fit: contain;
-            margin-bottom: 10px;
-        }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1rem; margin-top: 5px; }
-        .sidebar-header p { color: #6c757d; font-size: 0.7rem; }
-        .sidebar-nav {
-            flex: 1;
-            padding: 16px 12px;
-            overflow-y: auto;
-        }
-        .nav-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 12px 16px;
-            color: #404040;
-            text-decoration: none;
-            border-radius: 8px;
-            margin-bottom: 4px;
-            transition: all 0.3s ease;
-        }
-        .nav-item:hover { background: #f5f5f5; transform: translateX(5px); }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .nav-item span:first-child { font-size: 20px; }
-        .sidebar-footer {
-            padding: 16px;
-            border-top: 1px solid #e0e0e0;
-        }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar {
-            width: 40px;
-            height: 40px;
-            border-radius: 50%;
-            object-fit: cover;
-        }
-        
-        /* Main Content */
-        .main-content {
-            margin-left: 280px;
-            padding: 24px;
-            width: 100%;
-        }
-        
-        /* Tarjeta de perfil */
-        .profile-card {
-            background: white;
-            border-radius: 16px;
-            padding: 25px;
-            margin-bottom: 24px;
-            display: flex;
-            gap: 30px;
-            align-items: flex-start;
-            flex-wrap: wrap;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.05);
-        }
-        .profile-photo {
-            width: 120px;
-            height: 120px;
-            border-radius: 50%;
-            object-fit: cover;
-            border: 3px solid #2c5f2d;
-        }
-        .profile-info {
-            flex: 1;
-        }
-        .profile-info h2 {
-            color: #2c5f2d;
-            font-size: 24px;
-            margin-bottom: 5px;
-        }
-        .profile-info .grado {
-            color: #666;
-            margin-bottom: 15px;
-            font-size: 14px;
-        }
-        .info-grid {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 12px;
-            margin-top: 10px;
-        }
-        .info-item {
-            padding: 10px;
-            background: #f8f9fa;
-            border-radius: 10px;
-            border-left: 3px solid #2c5f2d;
-        }
-        .info-item strong {
-            display: block;
-            color: #2c5f2d;
-            font-size: 11px;
-            margin-bottom: 5px;
-            text-transform: uppercase;
-        }
-        .info-item span {
-            color: #333;
-            font-size: 13px;
-        }
-        .badge-estado {
-            display: inline-block;
-            padding: 4px 12px;
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 600;
-            background: #e8f5e9;
-            color: #2e7d32;
-        }
-        
-        /* Stats cards */
-        .stats {
-            display: flex;
-            gap: 20px;
-            margin-bottom: 24px;
-            flex-wrap: wrap;
-        }
-        .stat-card {
-            background: white;
-            padding: 20px 30px;
-            border-radius: 12px;
-            text-align: center;
-            flex: 1;
-            min-width: 150px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.05);
-        }
-        .stat-number { font-size: 32px; font-weight: bold; color: #2c5f2d; }
-        .stat-label { color: #666; margin-top: 8px; font-size: 14px; }
-        
-        /* Tabla */
-        .card {
-            background: white;
-            border-radius: 12px;
-            padding: 20px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.05);
-            margin-bottom: 24px;
-        }
-        .card h3 {
-            color: #2c5f2d;
-            margin-bottom: 15px;
-            font-size: 18px;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        th, td {
-            padding: 12px;
-            text-align: left;
-            border-bottom: 1px solid #e0e0e0;
-        }
-        th {
-            background: #f5f5f5;
-            font-weight: 600;
-        }
-        .badge {
-            display: inline-block;
-            padding: 4px 12px;
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .badge-aprobado { background: #e8f5e9; color: #2e7d32; }
-        .badge-reprobado { background: #ffebee; color: #c62828; }
-        .badge-pagado { background: #e8f5e9; color: #2e7d32; }
-        
-        .logout-btn {
-            background: #ffebee;
-            color: #c62828;
-            padding: 8px 16px;
-            border-radius: 8px;
-            text-decoration: none;
-            font-size: 14px;
-        }
-        
-        .cerrar-sesion {
-            text-align: right;
-            margin-bottom: 20px;
-        }
-        
-        @media (max-width: 768px) {
-            .sidebar { width: 80px; }
-            .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; }
-            .logo-img { display: none; }
-            .main-content { margin-left: 80px; }
-            .info-grid { grid-template-columns: 1fr; }
-        }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <!-- Sidebar -->
-    <aside class="sidebar">
-        <div class="sidebar-header">
-            <img src="../assets/images/logo.jpeg" alt="COBACH BC" class="logo-img" onerror="this.src='https://placehold.co/200x60/2c5f2d/white?text=COBACH+BC'">
-            <p>Alumno</p>
+/** Resumen visual del estado de una solicitud. */
+function tarjeta_solicitud(array $sol, array $detalles): void
+{
+    $est = ri_estado($sol['estado']);
+    ?>
+    <section class="card">
+        <div class="card-header">
+            <div>
+                <h2><?= icon('receipt') ?>Solicitud <?= e($sol['folio']) ?></h2>
+                <p><?= e($sol['periodo']) ?></p>
+            </div>
+            <?= badge($est['texto'], $est['badge']) ?>
         </div>
-        <nav class="sidebar-nav">
-            <a href="?pagina=inicio" class="nav-item <?php echo $pagina == 'inicio' ? 'active' : ''; ?>">
-                <span>🏠</span> <span>Inicio</span>
-            </a>
-            <a href="?pagina=horario" class="nav-item <?php echo $pagina == 'horario' ? 'active' : ''; ?>">
-                <span>📅</span> <span>Horario</span>
-            </a>
-            <a href="?pagina=calificaciones" class="nav-item <?php echo $pagina == 'calificaciones' ? 'active' : ''; ?>">
-                <span>📊</span> <span>Calificaciones</span>
-            </a>
-            <a href="?pagina=recibos" class="nav-item <?php echo $pagina == 'recibos' ? 'active' : ''; ?>">
-                <span>🧾</span> <span>Recibos</span>
-            </a>
-            <a href="?pagina=reinscripcion" class="nav-item <?php echo $pagina == 'reinscripcion' ? 'active' : ''; ?>">
-                <span>💰</span> <span>Reinscripción</span>
-            </a>
-        </nav>
-        <div class="sidebar-footer">
-            <div class="user-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="user-avatar" onerror="this.src='../assets/uploads/default.jpg'">
+        <div class="card-body">
+            <?php if ($sol['estado'] === 'pendiente'): ?>
+                <div class="alert alert-warning" role="status"><?= icon('alert-triangle') ?><div>
+                    Realiza tu pago de <strong><?= e(dinero($sol['monto'])) ?></strong> a más tardar el <strong><?= e(fecha($sol['fecha_limite_pago'])) ?></strong>
+                    y entrega tu comprobante en control escolar. Quedarás inscrito cuando se registre tu pago.
+                </div></div>
+            <?php elseif ($sol['estado'] === 'pagado'): ?>
+                <div class="alert alert-success" role="status"><?= icon('check-circle') ?><div>
+                    Pago registrado el <?= e(fecha($sol['fecha_pago'])) ?>. Ya estás inscrito en las materias de esta solicitud.
+                </div></div>
+            <?php else: ?>
+                <div class="alert alert-error" role="status"><?= icon('alert-circle') ?><div>
+                    Esta solicitud fue cancelada y sus lugares se liberaron. Si es un error, acude a control escolar.
+                </div></div>
+            <?php endif; ?>
+            <dl class="dl mb">
+                <div><dt>Fecha de solicitud</dt><dd><?= e(fecha($sol['fecha_solicitud'])) ?></dd></div>
+                <div><dt>Fecha límite de pago</dt><dd><?= e(fecha($sol['fecha_limite_pago'])) ?></dd></div>
+                <div><dt>Monto</dt><dd><?= e(dinero($sol['monto'])) ?></dd></div>
+                <div><dt>Materias</dt><dd><?= count($detalles) ?></dd></div>
+            </dl>
+            <?php if ($detalles): ?>
+                <div class="table-wrap">
+                    <table class="table">
+                        <thead><tr><th>Materia</th><th>Grupo</th><th>Maestro</th><th>Horario</th><th>Estado</th></tr></thead>
+                        <tbody>
+                        <?php foreach ($detalles as $d): ?>
+                            <tr>
+                                <td><strong><?= e($d['materia']) ?></strong><div class="small muted"><?= e($d['clave']) ?></div></td>
+                                <td><?= e($d['grupo'] ?? '—') ?></td>
+                                <td><?= e($d['maestro'] ?: '—') ?></td>
+                                <td><?= e(ri_horario_texto($d['dias'], $d['horario'])) ?></td>
+                                <td><?= $d['estado'] === 'inscrito' ? badge('Inscrito', 'success') : ($d['estado'] === 'cancelado' ? badge('Cancelada', 'danger') : badge('Apartada', 'warning')) ?></td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endif; ?>
+        </div>
+        <div class="card-footer">
+            <a class="btn btn-secondary" href="<?= e(base_url('alumno/recibo.php?id=' . (int)$sol['id'])) ?>"><?= icon('receipt') ?>Ver recibo</a>
+            <a class="btn btn-ghost" href="<?= e(base_url('alumno/recibo.php?id=' . (int)$sol['id'] . '&pdf=1')) ?>"><?= icon('download') ?>Descargar PDF</a>
+        </div>
+    </section>
+    <?php
+}
+
+[$titulo, $subtitulo] = $paginas[$pagina];
+$opts = ['subtitle' => $subtitulo, 'styles' => ['css/reinscripcion.css']];
+layout_start($titulo, $pagina, $opts);
+
+if (!$alumno || $alumno['matricula'] === null): ?>
+    <div class="alert alert-warning" role="status"><?= icon('alert-triangle') ?><div>Tu expediente de alumno no está completo (sin matrícula). Acude a control escolar.</div></div>
+<?php endif;
+
+// =====================================================================
+if ($pagina === 'inicio'):
+    $materias = alumno_materias($pdo, $alumnoId);
+    $promGeneral = promedio(array_column($materias, 'promedio'));
+    $st = $pdo->prepare("
+        SELECT r.*, p.nombre AS periodo FROM reinscripciones r
+        LEFT JOIN periodos_inscripcion p ON p.id = r.periodo_id
+        WHERE r.alumno_id = ? ORDER BY r.fecha_solicitud DESC, r.id DESC LIMIT 1
+    ");
+    $st->execute([$alumnoId]);
+    $ultima = $st->fetch();
+    $periodo = ri_periodo_abierto($pdo);
+    $yaSolicito = false;
+    if ($periodo && $ultima && (int)$ultima['periodo_id'] === (int)$periodo['id']) $yaSolicito = true;
+    ?>
+    <section class="card">
+        <div class="card-body">
+            <div class="profile-head">
+                <img class="avatar avatar-lg" src="<?= e(avatar_url($alumno['foto'] ?? null)) ?>" alt="Foto de perfil">
                 <div>
-                    <p><?php echo $_SESSION['nombre']; ?></p>
-                    <a href="../logout.php" style="color:#f44336;">Cerrar Sesión</a>
+                    <h2><?= e(trim(($alumno['nombre'] ?? '') . ' ' . ($alumno['apellido'] ?? ''))) ?></h2>
+                    <p class="muted">Matrícula <?= e($alumno['matricula'] ?? '—') ?></p>
                 </div>
             </div>
+            <dl class="dl mt">
+                <div><dt>Grado</dt><dd><?= e($alumno['grado'] ?: 'No asignado') ?></dd></div>
+                <div><dt>Grupo</dt><dd><?= e($alumno['grupo'] ?? 'Sin grupo asignado') ?></dd></div>
+                <div><dt>Correo</dt><dd><?= e($alumno['email'] ?? '') ?></dd></div>
+                <div><dt>Teléfono</dt><dd><?= e($alumno['telefono'] ?: 'No registrado') ?></dd></div>
+            </dl>
         </div>
-    </aside>
-    
-    <!-- Main Content -->
-    <main class="main-content">
-        <!-- Botón cerrar sesión arriba a la derecha -->
-        <div class="cerrar-sesion">
-            <a href="../logout.php" class="logout-btn">🚪 Cerrar Sesión</a>
+    </section>
+
+    <div class="stats">
+        <div class="stat"><div class="stat-icon"><?= icon('book') ?></div><div><div class="stat-value"><?= count($materias) ?></div><div class="stat-label">Materias cursando</div></div></div>
+        <div class="stat"><div class="stat-icon info"><?= icon('chart') ?></div><div><div class="stat-value"><?= $promGeneral === null ? '—' : e(number_format($promGeneral, 2)) ?></div><div class="stat-label">Promedio general</div></div></div>
+        <div class="stat">
+            <?php if ($ultima): $est = ri_estado($ultima['estado']); ?>
+                <div class="stat-icon <?= $ultima['estado'] === 'pagado' ? '' : ($ultima['estado'] === 'pendiente' ? 'warning' : 'danger') ?>"><?= icon('wallet') ?></div>
+                <div><div class="stat-value stat-text"><?= e($est['texto']) ?></div><div class="stat-label">Reinscripción <?= e($ultima['periodo'] ?? '') ?></div></div>
+            <?php else: ?>
+                <div class="stat-icon warning"><?= icon('wallet') ?></div>
+                <div><div class="stat-value stat-text">Sin solicitud</div><div class="stat-label">Reinscripción</div></div>
+            <?php endif; ?>
         </div>
-        
-        <!-- PÁGINA DE INICIO -->
-        <?php if($pagina == 'inicio'): ?>
-            <!-- Perfil con foto e información completa -->
-            <div class="profile-card">
-                <img src="../assets/uploads/<?php echo $alumno['foto'] ?? 'default.jpg'; ?>" class="profile-photo" onerror="this.src='../assets/uploads/default.jpg'">
-                <div class="profile-info">
-                    <h2><?php echo htmlspecialchars($alumno['nombre'] . ' ' . ($alumno['apellido'] ?? '')); ?></h2>
-                    <div class="grado">
-                        ID: <?php echo $alumno['id']; ?> | 
-                        Grado: <?php echo $alumno['grado'] ?? 'No asignado'; ?> | 
-                        Grupo: <?php echo $alumno['grupo_id'] ?? 'No asignado'; ?>
-                    </div>
-                    <div class="info-grid">
-                        <div class="info-item"><strong>📧 Correo</strong><span><?php echo htmlspecialchars($alumno['email']); ?></span></div>
-                        <div class="info-item"><strong>📱 Teléfono</strong><span><?php echo $alumno['telefono'] ? htmlspecialchars($alumno['telefono']) : 'No registrado'; ?></span></div>
-                        <div class="info-item"><strong>🔢 Matrícula</strong><span><?php echo $alumno['matricula'] ?? 'No asignada'; ?></span></div>
-                        <div class="info-item"><strong>🎂 Fecha Nacimiento</strong><span><?php echo $fecha_nacimiento; ?></span></div>
-                        <div class="info-item"><strong>📅 Registro</strong><span><?php echo $fecha_registro; ?></span></div>
-                        <div class="info-item"><strong>👤 Rol</strong><span><?php echo ucfirst($alumno['rol']); ?></span></div>
-                        <div class="info-item"><strong>📊 Estado</strong><span class="badge-estado"><?php echo $alumno['estado'] == 'vigente' ? '✅ Activo' : '❌ Inactivo'; ?></span></div>
-                        <div class="info-item"><strong>🔐 Intentos fallidos</strong><span><?php echo $alumno['intentos_fallidos'] ?? 0; ?></span></div>
-                        <div class="info-item"><strong>⏰ Bloqueado hasta</strong><span><?php echo $bloqueado_hasta; ?></span></div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Stats: Materias cursando, promedio -->
-            <div class="stats">
-                <div class="stat-card">
-                    <div class="stat-number"><?php echo count($materias); ?></div>
-                    <div class="stat-label">📚 Materias Cursando</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-number"><?php echo number_format($promedio_general, 1); ?></div>
-                    <div class="stat-label">📊 Promedio General</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-number">✅</div>
-                    <div class="stat-label">Vigente</div>
-                </div>
+    </div>
+
+    <?php if ($periodo && !$yaSolicito): ?>
+        <div class="alert alert-info" role="status"><?= icon('info') ?><div>
+            El periodo <strong><?= e($periodo['nombre']) ?></strong> está abierto hasta el <?= e(fecha($periodo['fecha_fin'])) ?>.
+            <a href="<?= e(base_url('alumno/index.php?pagina=reinscripcion')) ?>">Reinscríbete ahora</a>.
+        </div></div>
+    <?php elseif ($ultima && $ultima['estado'] === 'pendiente'): ?>
+        <div class="alert alert-warning" role="status"><?= icon('alert-triangle') ?><div>
+            Tienes un pago pendiente de <?= e(dinero($ultima['monto'])) ?> con fecha límite <?= e(fecha($ultima['fecha_limite_pago'])) ?>.
+            <a href="<?= e(base_url('alumno/recibo.php?id=' . (int)$ultima['id'])) ?>">Ver ficha de pago</a>.
+        </div></div>
+    <?php endif; ?>
+
+    <section class="card">
+        <div class="card-header">
+            <div><h2>Mis materias</h2><p>Promedio de las unidades capturadas</p></div>
+            <a class="btn btn-secondary btn-sm" href="<?= e(base_url('alumno/index.php?pagina=calificaciones')) ?>">Ver calificaciones</a>
+        </div>
+        <?php if (!$materias): ?>
+            <div class="empty"><?= icon('book') ?><h3>Sin materias</h3><p>Aún no estás inscrito en ninguna materia.</p></div>
+        <?php else: ?>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>Materia</th><th>Grupo</th><th class="text-right">Promedio</th><th>Estado</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($materias as $m): ?>
+                        <tr>
+                            <td><strong><?= e($m['nombre']) ?></strong></td>
+                            <td><?= e($m['grupo'] ?? '—') ?></td>
+                            <td class="text-right"><?= $m['promedio'] === null ? '—' : e(number_format($m['promedio'], 2)) ?></td>
+                            <td><?= badge($m['estado'][0], $m['estado'][1]) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
             </div>
         <?php endif; ?>
-        
-        <!-- PÁGINA DE HORARIO -->
-        <?php if($pagina == 'horario'): ?>
-            <div class="card">
-                <h3>📅 Mi Horario de Clases</h3>
-                <?php if(empty($horario)): ?>
-                    <p style="text-align: center; padding: 20px;">No hay horario asignado aún</p>
-                <?php else: ?>
-                    <div style="overflow-x: auto;">
-                        <table>
-                            <thead>
-                                <tr><th>Día</th><th>Horario</th><th>Materia</th><th>Maestro</th><th>Salón</th></thead>
-                            <tbody>
-                                <?php foreach($horario as $h): ?>
-                                <tr>
-                                    <td><?php echo $h['dia']; ?></td>
-                                    <td><?php echo substr($h['hora_inicio'], 0, 5) . ' - ' . substr($h['hora_fin'], 0, 5); ?></td>
-                                    <td><?php echo htmlspecialchars($h['materia']); ?></td>
-                                    <td><?php echo htmlspecialchars($h['maestro']); ?></td>
-                                    <td><?php echo $h['salon'] ?? '---'; ?></td>
-                                </tr>
-                                <?php endforeach; ?>
-                            </tbody>
-                        </table>
-                    </div>
-                <?php endif; ?>
+    </section>
+
+<?php
+// =====================================================================
+elseif ($pagina === 'horario'):
+    $st = $pdo->prepare("
+        SELECT DISTINCT m.nombre AS materia, gm.dia, gm.hora_inicio, gm.hora_fin, gm.salon, g.nombre AS grupo,
+               CONCAT_WS(' ', ma.nombre, ma.apellido) AS maestro
+        FROM alumno_materias am
+        JOIN grupo_materias gm ON gm.materia_id = am.materia_id AND gm.grupo_id = am.grupo_id
+        JOIN materias m ON m.id = gm.materia_id
+        JOIN grupos g ON g.id = gm.grupo_id
+        LEFT JOIN usuarios ma ON ma.id = gm.maestro_id
+        WHERE am.alumno_id = ?
+        ORDER BY FIELD(gm.dia, 'Lunes','Martes','Miércoles','Jueves','Viernes'), gm.hora_inicio, m.nombre
+    ");
+    $st->execute([$alumnoId]);
+    $porDia = [];
+    foreach ($st->fetchAll() as $h) {
+        $porDia[$h['dia'] ?: 'Sin día'][] = $h;
+    }
+    ?>
+    <section class="card">
+        <div class="card-header">
+            <div><h2><?= icon('calendar') ?>Horario semanal</h2><p><?= e($alumno['grupo'] ? 'Grupo ' . $alumno['grupo'] : 'Sin grupo asignado') ?></p></div>
+            <button type="button" class="btn btn-secondary btn-sm no-print" data-print><?= icon('printer') ?>Imprimir</button>
+        </div>
+        <?php if (!$porDia): ?>
+            <div class="empty"><?= icon('calendar') ?><h3>Sin horario</h3><p>Aún no tienes clases asignadas.</p></div>
+        <?php else: ?>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>Día</th><th>Hora</th><th>Materia</th><th>Maestro</th><th>Salón</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($porDia as $dia => $clases): foreach ($clases as $i => $h): ?>
+                        <tr>
+                            <td class="schedule-day nowrap"><?= $i === 0 ? e($dia) : '' ?></td>
+                            <td class="nowrap"><?= e(substr((string)$h['hora_inicio'], 0, 5) . ' - ' . substr((string)$h['hora_fin'], 0, 5)) ?></td>
+                            <td><strong><?= e($h['materia']) ?></strong><div class="small muted"><?= e($h['grupo']) ?></div></td>
+                            <td><?= e($h['maestro'] ?: '—') ?></td>
+                            <td><?= e($h['salon'] ?: '—') ?></td>
+                        </tr>
+                    <?php endforeach; endforeach; ?>
+                    </tbody>
+                </table>
             </div>
         <?php endif; ?>
-        
-        <!-- PÁGINA DE CALIFICACIONES -->
-        <?php if($pagina == 'calificaciones'): ?>
-            <div class="card">
-                <h3>📊 Calificaciones Detalladas</h3>
-                <?php if(empty($materias)): ?>
-                    <p style="text-align: center; padding: 20px;">No hay calificaciones registradas aún</p>
-                <?php else: ?>
-                    <div style="overflow-x: auto;">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Materia</th><th>Grupo</th><th>U1</th><th>U2</th><th>U3</th>
-                                    <th>U4</th><th>U5</th><th>U6</th><th>Promedio</th><th>Estado</th>
-                                </thead>
-                                <tbody>
-                                    <?php foreach($materias as $m): 
-                                        $u1 = $m['u1'] ?? '-';
-                                        $u2 = $m['u2'] ?? '-';
-                                        $u3 = $m['u3'] ?? '-';
-                                        $u4 = $m['u4'] ?? '-';
-                                        $u5 = $m['u5'] ?? '-';
-                                        $u6 = $m['u6'] ?? '-';
-                                        
-                                        $suma = 0;
-                                        $count = 0;
-                                        foreach([$u1, $u2, $u3, $u4, $u5, $u6] as $nota) {
-                                            if(is_numeric($nota)) {
-                                                $suma += $nota;
-                                                $count++;
-                                            }
-                                        }
-                                        $promedio = $count > 0 ? $suma / 6 : 0;
-                                        $estado = $promedio >= 6 ? 'APROBADO' : 'REPROBADO';
-                                    ?>
-                                    <tr>
-                                        <td><?php echo htmlspecialchars($m['nombre']); ?></td>
-                                        <td><?php echo $m['grupo']; ?></td>
-                                        <td><?php echo is_numeric($u1) ? number_format($u1, 1) : '-'; ?></td>
-                                        <td><?php echo is_numeric($u2) ? number_format($u2, 1) : '-'; ?></td>
-                                        <td><?php echo is_numeric($u3) ? number_format($u3, 1) : '-'; ?></td>
-                                        <td><?php echo is_numeric($u4) ? number_format($u4, 1) : '-'; ?></td>
-                                        <td><?php echo is_numeric($u5) ? number_format($u5, 1) : '-'; ?></td>
-                                        <td><?php echo is_numeric($u6) ? number_format($u6, 1) : '-'; ?></td>
-                                        <td><strong><?php echo number_format($promedio, 2); ?></strong></td>
-                                        <td><span class="badge <?php echo $estado == 'APROBADO' ? 'badge-aprobado' : 'badge-reprobado'; ?>"><?php echo $estado; ?></span></td>
-                                    </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                                <tfoot>
-                                    <tr style="background: #f5f5f5;">
-                                        <td colspan="8"><strong>Promedio General:</strong></td>
-                                        <td><strong><?php echo number_format($promedio_general, 2); ?></strong></td>
-                                        <td><span class="badge <?php echo $promedio_general >= 6 ? 'badge-aprobado' : 'badge-reprobado'; ?>"><?php echo $promedio_general >= 6 ? 'APROBADO' : 'REPROBADO'; ?></span></td>
-                                    </tr>
-                                </tfoot>
-                        </table>
-                    </div>
-                <?php endif; ?>
+    </section>
+
+<?php
+// =====================================================================
+elseif ($pagina === 'calificaciones'):
+    $materias = alumno_materias($pdo, $alumnoId);
+    $promGeneral = promedio(array_column($materias, 'promedio'));
+    ?>
+    <section class="card">
+        <div class="card-header">
+            <div><h2><?= icon('chart') ?>Calificaciones por unidad</h2><p>Aprobatoria: <?= e(number_format(CALIFICACION_APROBATORIA, 1)) ?>. El promedio considera solo las unidades capturadas.</p></div>
+            <button type="button" class="btn btn-secondary btn-sm no-print" data-print><?= icon('printer') ?>Imprimir</button>
+        </div>
+        <?php if (!$materias): ?>
+            <div class="empty"><?= icon('chart') ?><h3>Sin calificaciones</h3><p>Aún no estás inscrito en materias.</p></div>
+        <?php else: ?>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>Materia</th><th>Grupo</th><th class="text-center">U1</th><th class="text-center">U2</th><th class="text-center">U3</th><th class="text-center">U4</th><th class="text-center">U5</th><th class="text-center">U6</th><th class="text-right">Promedio</th><th>Estado</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($materias as $m): ?>
+                        <tr>
+                            <td><strong><?= e($m['nombre']) ?></strong><div class="small muted"><?= e($m['clave']) ?></div></td>
+                            <td><?= e($m['grupo'] ?? '—') ?></td>
+                            <?php foreach (['u1', 'u2', 'u3', 'u4', 'u5', 'u6'] as $u): ?>
+                                <td class="text-center<?= $m[$u] !== null && (float)$m[$u] < CALIFICACION_APROBATORIA ? ' nota-baja' : '' ?>"><?= e(nota($m[$u])) ?></td>
+                            <?php endforeach; ?>
+                            <td class="text-right"><strong><?= $m['promedio'] === null ? '—' : e(number_format($m['promedio'], 2)) ?></strong></td>
+                            <td><?= badge($m['estado'][0], $m['estado'][1]) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                    <tfoot>
+                        <tr>
+                            <td colspan="8">Promedio general</td>
+                            <td class="text-right"><?= $promGeneral === null ? '—' : e(number_format($promGeneral, 2)) ?></td>
+                            <td><?php if ($promGeneral !== null) echo $promGeneral >= CALIFICACION_APROBATORIA ? badge('Aprobatorio', 'success') : badge('No aprobatorio', 'danger'); ?></td>
+                        </tr>
+                    </tfoot>
+                </table>
             </div>
         <?php endif; ?>
-        
-        <!-- PÁGINA DE RECIBOS -->
-        <?php if($pagina == 'recibos'): ?>
-            <div class="card">
-                <h3>🧾 Recibos de Pago</h3>
-                <?php if($reinscripcion): ?>
-                    <div style="overflow-x: auto;">
-                        <table>
-                            <thead><tr><th>Descripción</th><th>Emisión</th><th>Vigencia</th><th>Importe</th><th>Estado</th></tr></thead>
-                            <tbody>
-                                <tr>
-                                    <td>APORTACION VOLUNTARIA REINSCRIPCION</td>
-                                    <td><?php echo date('d/m/Y', strtotime($reinscripcion['fecha_solicitud'])); ?></td>
-                                    <td><?php echo date('d/m/Y', strtotime('+30 days', strtotime($reinscripcion['fecha_solicitud']))); ?></td>
-                                    <td>$<?php echo number_format($reinscripcion['monto'], 2); ?></td>
-                                    <td><span class="badge badge-pagado">CUBIERTO</span></td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                <?php else: ?>
-                    <p style="text-align: center; padding: 20px;">No hay recibos registrados</p>
-                <?php endif; ?>
-            </div>
-        <?php endif; ?>
-        
-        <!-- PÁGINA DE REINSCRIPCIÓN -->
-        <?php if($pagina == 'reinscripcion'): ?>
-            <div class="card">
-                <h3>💰 Reinscripción <?php echo date('Y'); ?>-<?php echo date('Y')+1; ?></h3>
-                <div style="text-align: center;">
-                    <?php if($reinscripcion): ?>
-                        <div style="background: #e8f5e9; padding: 20px; border-radius: 12px; margin-bottom: 20px;">
-                            <div style="font-size: 48px; margin-bottom: 10px;">✅</div>
-                            <h3 style="color: #2e7d32;">¡Reinscripción Completada!</h3>
-                            <p>Materias inscritas: <?php echo $reinscripcion['total_materias']; ?></p>
-                            <p>Monto total: $<?php echo number_format($reinscripcion['monto'], 2); ?></p>
-                        </div>
+    </section>
+
+<?php
+// =====================================================================
+elseif ($pagina === 'reinscripcion'):
+    $periodo = ri_periodo_abierto($pdo);
+    $solicitud = null;
+    if ($periodo) {
+        $st = $pdo->prepare("SELECT id FROM reinscripciones WHERE alumno_id = ? AND periodo_id = ?");
+        $st->execute([$alumnoId, $periodo['id']]);
+    } else {
+        $st = $pdo->prepare("SELECT id FROM reinscripciones WHERE alumno_id = ? ORDER BY fecha_solicitud DESC, id DESC LIMIT 1");
+        $st->execute([$alumnoId]);
+    }
+    $rid = $st->fetchColumn();
+    if ($rid) $solicitud = ri_obtener($pdo, (int)$rid);
+    $detalles = $solicitud ? ri_detalles($pdo, (int)$solicitud['id']) : [];
+
+    if (!$periodo):
+        $ref = ri_periodo_referencia($pdo); ?>
+        <section class="card">
+            <div class="card-body">
+                <div class="empty">
+                    <?= icon('calendar') ?>
+                    <h3>No hay un periodo de reinscripción abierto</h3>
+                    <?php if ($ref['proximo']): ?>
+                        <p>El próximo periodo, <strong><?= e($ref['proximo']['nombre']) ?></strong>, abre el <?= e(fecha($ref['proximo']['fecha_inicio'])) ?> y cierra el <?= e(fecha($ref['proximo']['fecha_fin'])) ?>.</p>
+                    <?php elseif ($ref['ultimo']): ?>
+                        <p>El último periodo, <strong><?= e($ref['ultimo']['nombre']) ?></strong>, estuvo abierto del <?= e(fecha($ref['ultimo']['fecha_inicio'])) ?> al <?= e(fecha($ref['ultimo']['fecha_fin'])) ?>. Espera el aviso de control escolar.</p>
                     <?php else: ?>
-                        <div style="background: #fff3e0; padding: 20px; border-radius: 12px; margin-bottom: 20px;">
-                            <p>No hay una reinscripción activa para el periodo actual</p>
-                            <p style="font-size: 24px; font-weight: bold; color: #f57c00;">$<?php echo number_format($monto_reinscripcion, 2); ?></p>
-                            <p style="margin-top: 15px;">Acude al departamento de control escolar para realizar tu reinscripción</p>
-                        </div>
+                        <p>Control escolar publicará las fechas próximamente.</p>
                     <?php endif; ?>
                 </div>
             </div>
+        </section>
+        <?php if ($solicitud) tarjeta_solicitud($solicitud, $detalles); ?>
+    <?php else:
+        $editable = !$solicitud || $solicitud['estado'] === 'pendiente';
+        if ($solicitud) tarjeta_solicitud($solicitud, $detalles);
+        if ($editable):
+            $oferta = ri_oferta($pdo, (int)$periodo['id']);
+            $elegidas = array_map('intval', array_column($detalles, 'materia_disponible_id'));
+            $grupos = [];
+            foreach ($oferta as $o) $grupos[$o['grupo'] ?? 'Sin grupo'][] = $o;
+            ?>
+            <section class="card">
+                <div class="card-header">
+                    <div>
+                        <h2><?= icon('user-check') ?><?= $solicitud ? 'Modificar mis materias' : 'Elige tus materias' ?></h2>
+                        <p><?= e($periodo['nombre']) ?>: del <?= e(fecha($periodo['fecha_inicio'])) ?> al <?= e(fecha($periodo['fecha_fin'])) ?>. Cuota: <strong><?= e(dinero($periodo['monto'])) ?></strong> (plazo de pago: <?= (int)$periodo['dias_vigencia_pago'] ?> días).</p>
+                    </div>
+                </div>
+                <?php if (!$oferta): ?>
+                    <div class="empty"><?= icon('book') ?><h3>Aún no hay oferta publicada</h3><p>Control escolar todavía no publica las materias de este periodo. Vuelve a consultar más tarde.</p></div>
+                <?php else: ?>
+                <form method="post" data-confirm="<?= $solicitud ? '¿Guardar los cambios en tu selección de materias?' : '¿Confirmas tu solicitud de reinscripción con las materias seleccionadas?' ?>" id="form-reinscripcion">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="accion" value="guardar_reinscripcion">
+                    <div class="card-body">
+                        <p class="muted small">Elige cada materia en un solo grupo. Los lugares se apartan al enviar y se confirman cuando control escolar registra tu pago.</p>
+                    </div>
+                    <?php foreach ($grupos as $nombreGrupo => $items): ?>
+                        <div class="card-body ri-grupo">
+                            <div class="toolbar">
+                                <h3 class="ri-grupo-titulo"><?= icon('layers') ?> Grupo <?= e($nombreGrupo) ?></h3>
+                                <button type="button" class="btn btn-ghost btn-sm" data-elegir-grupo="<?= e($nombreGrupo) ?>"><?= icon('check') ?>Elegir todo el grupo</button>
+                            </div>
+                        </div>
+                        <div class="table-wrap">
+                            <table class="table">
+                                <thead><tr><th class="ri-col-check"><span class="sr-only">Elegir</span></th><th>Materia</th><th>Maestro</th><th>Horario</th><th>Salón</th><th class="text-right">Lugares</th></tr></thead>
+                                <tbody>
+                                <?php foreach ($items as $o):
+                                    $mio = in_array((int)$o['id'], $elegidas, true);
+                                    $lleno = (int)$o['disponibles'] <= 0 && !$mio; ?>
+                                    <tr>
+                                        <td>
+                                            <input type="checkbox" name="materias[]" value="<?= (int)$o['id'] ?>"
+                                                   id="md<?= (int)$o['id'] ?>" data-materia="<?= (int)$o['materia_id'] ?>" data-grupo="<?= e($nombreGrupo) ?>"
+                                                   <?= $mio ? 'checked' : '' ?> <?= $lleno ? 'disabled' : '' ?>>
+                                        </td>
+                                        <td><label for="md<?= (int)$o['id'] ?>"><strong><?= e($o['materia']) ?></strong></label><div class="small muted"><?= e($o['clave']) ?></div></td>
+                                        <td><?= e($o['maestro'] ?: 'Por asignar') ?></td>
+                                        <td><?= e(ri_horario_texto($o['dias'], $o['horario'])) ?></td>
+                                        <td><?= e($o['salon'] ?: '—') ?></td>
+                                        <td class="text-right nowrap"><?= $lleno ? badge('Lleno', 'danger') : e((int)$o['disponibles'] . ' de ' . (int)$o['cupo_maximo']) ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    <?php endforeach; ?>
+                    <div class="card-footer ri-resumen">
+                        <span><strong id="ri-contador"><?= count($elegidas) ?></strong> materia(s) seleccionada(s). Total a pagar: <strong><?= e(dinero($solicitud['monto'] ?? $periodo['monto'])) ?></strong></span>
+                        <button type="submit" class="btn btn-primary"><?= icon('check') ?><?= $solicitud ? 'Guardar cambios' : 'Solicitar reinscripción' ?></button>
+                    </div>
+                </form>
+                <script src="<?= e(asset('js/reinscripcion.js')) ?>" defer></script>
+                <?php endif; ?>
+            </section>
         <?php endif; ?>
-    </main>
-</div>
-</body>
-</html>
+    <?php endif; ?>
+
+<?php
+// =====================================================================
+elseif ($pagina === 'recibos'):
+    $st = $pdo->prepare("
+        SELECT r.*, p.nombre AS periodo,
+               (SELECT COUNT(*) FROM reinscripciones_detalle rd WHERE rd.reinscripcion_id = r.id) AS materias
+        FROM reinscripciones r
+        LEFT JOIN periodos_inscripcion p ON p.id = r.periodo_id
+        WHERE r.alumno_id = ?
+        ORDER BY r.fecha_solicitud DESC, r.id DESC
+    ");
+    $st->execute([$alumnoId]);
+    $recibos = $st->fetchAll();
+    ?>
+    <section class="card">
+        <div class="card-header"><div><h2><?= icon('receipt') ?>Mis recibos</h2><p>Fichas de pago de todas tus reinscripciones</p></div></div>
+        <?php if (!$recibos): ?>
+            <div class="empty"><?= icon('receipt') ?><h3>Sin recibos</h3><p>Cuando solicites una reinscripción aquí aparecerá tu ficha de pago.</p></div>
+        <?php else: ?>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>Folio</th><th>Periodo</th><th>Emisión</th><th>Fecha límite</th><th class="text-right">Materias</th><th class="text-right">Monto</th><th>Estado</th><th></th></tr></thead>
+                    <tbody>
+                    <?php foreach ($recibos as $r): $est = ri_estado($r['estado']); ?>
+                        <tr>
+                            <td class="nowrap"><strong><?= e($r['folio']) ?></strong></td>
+                            <td><?= e($r['periodo'] ?? '—') ?></td>
+                            <td class="nowrap"><?= e(fecha($r['fecha_solicitud'])) ?></td>
+                            <td class="nowrap"><?= e(fecha($r['fecha_limite_pago'])) ?></td>
+                            <td class="text-right"><?= (int)$r['materias'] ?></td>
+                            <td class="text-right"><?= e(dinero($r['monto'])) ?></td>
+                            <td><?= badge($est['texto'], $est['badge']) ?></td>
+                            <td class="actions">
+                                <a class="btn btn-secondary btn-sm" href="<?= e(base_url('alumno/recibo.php?id=' . (int)$r['id'])) ?>"><?= icon('eye') ?>Ver</a>
+                                <a class="icon-btn" title="Descargar PDF" aria-label="Descargar PDF" href="<?= e(base_url('alumno/recibo.php?id=' . (int)$r['id'] . '&pdf=1')) ?>"><?= icon('download') ?></a>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php endif; ?>
+    </section>
+<?php endif;
+
+layout_end();

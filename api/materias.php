@@ -1,44 +1,53 @@
 <?php
 // api/materias.php
+// GET: cualquier usuario autenticado.  POST/PUT/DELETE: solo administrador + token CSRF (cabecera X-CSRF-Token).
+//   GET    api/materias.php[?id=N][&activas=1]
+//   POST   api/materias.php                 {"nombre","clave","creditos"}
+//   PUT    api/materias.php?id=N            {"nombre","clave","creditos"} o {"estado":0|1}
+//   DELETE api/materias.php?id=N            (409 si la materia tiene uso: desactívala)
 
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST");
-header("Content-Type: application/json; charset=UTF-8");
-
-// Incluir la conexión y el controlador
-require_once __DIR__ . '/../db.php';
+require_once __DIR__ . '/../includes/bootstrap.php';
 require_once __DIR__ . '/../controllers/MateriaController.php';
 
-$controller = new MateriaController($conn);
-$method = $_SERVER['REQUEST_METHOD'];
+header('X-Content-Type-Options: nosniff');
 
-switch ($method) {
-    case 'GET':
-        $id = isset($_GET['id']) ? intval($_GET['id']) : null;
-        $controller->get($id);
-        break;
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$id     = input_int('id', null, $_GET);
 
-    case 'POST':
-        $input = json_decode(file_get_contents("php://input"), true);
-        if (!$input) { $input = $_POST; }
-        $controller->post($input);
-        break;
-
-    default:
-        http_response_code(405);
-        echo json_encode(["status" => "error", "message" => "Método no permitido"]);
-        break;
-
-
-        // ... dentro del switch($method)
-    case 'PUT':
-        $id = isset($_GET['id']) ? intval($_GET['id']) : null;
-        $input = json_decode(file_get_contents("php://input"), true);
-        $controller->put($id, $input);
-        break;
-    case 'DELETE':
-        $id = isset($_GET['id']) ? intval($_GET['id']) : null;
-        $controller->delete($id);
-        break;
+/** Cuerpo JSON (o formulario como respaldo). */
+function leer_cuerpo(): array {
+    $raw = file_get_contents('php://input');
+    $json = $raw !== '' ? json_decode($raw, true) : null;
+    if (is_array($json)) return $json;
+    if ($raw !== '' && $json === null && empty($_POST)) {
+        json_response(['status' => 'error', 'message' => 'El cuerpo de la petición no es JSON válido.'], 400);
+    }
+    $datos = $_POST;
+    unset($datos['csrf']);
+    return $datos;
 }
-?>
+
+try {
+    if ($method === 'GET') {
+        require_role(['admin', 'docente', 'alumno'], true);
+        (new MateriaController($pdo))->get($id, ($_GET['activas'] ?? '') === '1');
+    }
+
+    if (!in_array($method, ['POST', 'PUT', 'DELETE'], true)) {
+        header('Allow: GET, POST, PUT, DELETE');
+        json_response(['status' => 'error', 'message' => 'Método no permitido'], 405);
+    }
+
+    require_role('admin', true);
+    csrf_verify(true);
+    $controller = new MateriaController($pdo);
+
+    match ($method) {
+        'POST'   => $controller->post(leer_cuerpo()),
+        'PUT'    => $controller->put($id, leer_cuerpo()),
+        'DELETE' => $controller->delete($id),
+    };
+} catch (Throwable $e) {
+    error_log('api/materias.php: ' . $e->getMessage());
+    json_response(['status' => 'error', 'message' => 'Error interno del servidor.'], 500);
+}

@@ -1,596 +1,232 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'docente') { 
-    header("Location: ../login.php"); 
-    exit(); 
-}
-require_once '../config/db.php';
+/**
+ * Captura de calificaciones por clase (materia + grupo).
+ * Una fila por alumno con 6 unidades; "Guardar cambios" hace upsert de lo capturado
+ * y borra las unidades que se dejaron vacías. Todo en una transacción.
+ */
+require_once __DIR__ . '/../includes/layout.php';
+require_once __DIR__ . '/_docente.php';
+$user = require_role('docente');
+$uid = $user['id'];
 
-$profesor_id = $_SESSION['user_id'];
-$mensaje = '';
-$error = '';
+// ---------------------------------------------------------------- Guardar (POST)
+if (is_post()) {
+    csrf_verify();
+    $mid = input_int('materia_id');
+    $gid = input_int('grupo_id');
+    $volver = 'maestro/alumnos.php' . ($mid && $gid ? '?' . http_build_query(['materia_id' => $mid, 'grupo_id' => $gid]) : '');
 
-// Eliminar calificación
-if(isset($_GET['eliminar_calif'])) {
-    $alumno_id = $_GET['alumno_id'];
-    $materia_id = $_GET['materia_id'];
-    $unidad = $_GET['unidad'];
-    
-    $stmt = $pdo->prepare("DELETE FROM calificaciones WHERE alumno_id = ? AND materia_id = ? AND unidad = ?");
-    if($stmt->execute([$alumno_id, $materia_id, $unidad])) {
-        $mensaje = "✅ Calificación eliminada correctamente";
-    } else {
-        $error = "❌ Error al eliminar calificación";
+    if (!$mid || !$gid || !docente_imparte($pdo, $uid, $mid, $gid)) {
+        flash('error', 'No impartes esa materia en ese grupo.');
+        redirect('maestro/alumnos.php');
     }
-}
 
-// Editar calificación individual
-if(isset($_POST['editar_calif'])) {
-    $alumno_id = $_POST['alumno_id'];
-    $materia_id = $_POST['materia_id'];
-    $unidad = $_POST['unidad'];
-    $calificacion = $_POST['calificacion'];
-    
-    $stmt = $pdo->prepare("
-        INSERT INTO calificaciones (alumno_id, materia_id, unidad, calificacion) 
-        VALUES (?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE calificacion = ?
-    ");
-    if($stmt->execute([$alumno_id, $materia_id, $unidad, $calificacion, $calificacion])) {
-        $mensaje = "✅ Calificación actualizada correctamente";
-    } else {
-        $error = "❌ Error al actualizar calificación";
+    $cal = $_POST['cal'] ?? [];
+    if (!is_array($cal) || !$cal) {
+        flash('warning', 'No se recibieron calificaciones.');
+        redirect($volver);
     }
-}
 
-// Guardar todas las calificaciones de un alumno
-if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['guardar_todas'])) {
-    $alumno_id = $_POST['alumno_id'];
-    $materia_id = $_POST['materia_id'];
-    
-    for($u = 1; $u <= 6; $u++) {
-        $calif = $_POST["unidad_{$u}"] ?? null;
-        if($calif !== null && $calif !== '') {
-            $stmt = $pdo->prepare("
-                INSERT INTO calificaciones (alumno_id, materia_id, unidad, calificacion) 
-                VALUES (?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE calificacion = ?
-            ");
-            $stmt->execute([$alumno_id, $materia_id, $u, $calif, $calif]);
+    $alumnos = clase_calificaciones($pdo, $mid, $gid);   // solo los inscritos en (materia, grupo)
+    $errores = [];
+    $nuevas  = [];   // [alumno_id][unidad] => float|null
+
+    foreach ($cal as $aid => $unidades) {
+        $aid = filter_var($aid, FILTER_VALIDATE_INT);
+        if ($aid === false || !isset($alumnos[$aid]) || !is_array($unidades)) {
+            flash('error', 'Uno de los alumnos enviados no está inscrito en esta clase. No se guardó nada.');
+            redirect($volver);
+        }
+        $nombre = trim($alumnos[$aid]['nombre'] . ' ' . $alumnos[$aid]['apellido']);
+        for ($u = 1; $u <= UNIDADES; $u++) {
+            $raw = $unidades[$u] ?? null;
+            if ($raw === null) continue;                 // unidad no enviada: no se toca
+            if (!is_string($raw)) { $errores[] = "$nombre, unidad $u: valor inválido."; continue; }
+            $raw = str_replace(',', '.', trim($raw));
+            if ($raw === '') { $nuevas[$aid][$u] = null; continue; }
+            if (!preg_match('/^\d{1,2}(\.\d{1,2})?$/', $raw) || (float)$raw > 10) {
+                $errores[] = "$nombre, unidad $u: escribe un número de 0 a 10 (máx. 2 decimales).";
+                continue;
+            }
+            $nuevas[$aid][$u] = round((float)$raw, 2);
         }
     }
-    $mensaje = "✅ Calificaciones guardadas correctamente";
-}
 
-// Obtener materias del profesor
-$materias = $pdo->prepare("
-    SELECT DISTINCT gm.materia_id, m.nombre as materia_nombre, m.clave, gm.grupo_id, g.nombre as grupo_nombre
-    FROM grupo_materias gm
-    JOIN materias m ON gm.materia_id = m.id
-    JOIN grupos g ON gm.grupo_id = g.id
-    WHERE gm.maestro_id = ?
-    ORDER BY m.nombre
-");
-$materias->execute([$profesor_id]);
-$materias = $materias->fetchAll();
-
-// Obtener calificaciones existentes
-$calificaciones_existentes = [];
-$stmt = $pdo->prepare("SELECT alumno_id, materia_id, unidad, calificacion FROM calificaciones");
-$stmt->execute();
-foreach($stmt->fetchAll() as $c) {
-    $calificaciones_existentes[$c['alumno_id']][$c['materia_id']][$c['unidad']] = $c['calificacion'];
-}
-
-// Materia seleccionada
-$materia_seleccionada = $_GET['materia_id'] ?? ($materias[0]['materia_id'] ?? 0);
-$grupo_seleccionado = 0;
-$alumnos = [];
-$materia_nombre = '';
-$grupo_nombre = '';
-
-if($materia_seleccionada) {
-    foreach($materias as $m) {
-        if($m['materia_id'] == $materia_seleccionada) {
-            $grupo_seleccionado = $m['grupo_id'];
-            $materia_nombre = $m['materia_nombre'];
-            $grupo_nombre = $m['grupo_nombre'];
-            break;
-        }
+    if ($errores) {
+        $_SESSION['cal_borrador'] = ['clase' => clase_key($mid, $gid), 'cal' => $cal];
+        $extra = count($errores) > 5 ? ' (y ' . (count($errores) - 5) . ' más)' : '';
+        flash('error', 'No se guardó nada. Corrige: ' . implode(' ', array_slice($errores, 0, 5)) . $extra);
+        redirect($volver);
     }
-    
-    $stmt = $pdo->prepare("
-        SELECT u.id, u.nombre, u.apellido, a.matricula
-        FROM alumno_materias am
-        JOIN usuarios u ON am.alumno_id = u.id
-        JOIN alumnos a ON u.id = a.id
-        WHERE am.materia_id = ? AND am.grupo_id = ?
-        ORDER BY u.nombre
-    ");
-    $stmt->execute([$materia_seleccionada, $grupo_seleccionado]);
-    $alumnos = $stmt->fetchAll();
+
+    $upsert = $pdo->prepare('
+        INSERT INTO calificaciones (alumno_id, materia_id, unidad, calificacion) VALUES (?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE calificacion = VALUES(calificacion), fecha_registro = CURRENT_TIMESTAMP
+    ');
+    $borrar = $pdo->prepare('DELETE FROM calificaciones WHERE alumno_id = ? AND materia_id = ? AND unidad = ?');
+    $guardadas = $eliminadas = 0;
+    try {
+        $pdo->beginTransaction();
+        foreach ($nuevas as $aid => $unidades) {
+            foreach ($unidades as $u => $valor) {
+                $actual = $alumnos[$aid]['u'][$u];
+                if ($valor === null) {
+                    if ($actual !== null) { $borrar->execute([$aid, $mid, $u]); $eliminadas++; }
+                } elseif ($actual === null || abs($actual - $valor) > 0.001) {
+                    $upsert->execute([$aid, $mid, $u, $valor]);
+                    $guardadas++;
+                }
+            }
+        }
+        $pdo->commit();
+    } catch (PDOException $ex) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error_log('Guardar calificaciones: ' . $ex->getMessage());
+        $_SESSION['cal_borrador'] = ['clase' => clase_key($mid, $gid), 'cal' => $cal];
+        flash('error', 'No se pudieron guardar las calificaciones. No se aplicó ningún cambio; inténtalo de nuevo.');
+        redirect($volver);
+    }
+
+    if ($guardadas + $eliminadas === 0) {
+        flash('info', 'No había cambios que guardar.');
+    } else {
+        $partes = [];
+        if ($guardadas)  $partes[] = "$guardadas calificación(es) guardada(s)";
+        if ($eliminadas) $partes[] = "$eliminadas eliminada(s)";
+        flash('success', 'Cambios guardados: ' . implode(' y ', $partes) . '.');
+    }
+    redirect($volver);
 }
 
-// Datos para el modal
-$modal_alumno_id = $_GET['edit_alumno'] ?? 0;
-$modal_materia_id = $_GET['edit_materia'] ?? 0;
-$modal_unidad = $_GET['edit_unidad'] ?? 0;
-$modal_calificacion = '';
-if($modal_alumno_id && $modal_materia_id && $modal_unidad) {
-    $modal_calificacion = $calificaciones_existentes[$modal_alumno_id][$modal_materia_id][$modal_unidad] ?? '';
+// ---------------------------------------------------------------- Vista (GET)
+$clases = docente_clases($pdo, $uid);
+[$clase, $ajena] = clase_solicitada($clases, $_GET);
+$alumnos = $clase ? clase_calificaciones($pdo, (int)$clase['materia_id'], (int)$clase['grupo_id']) : [];
+$resumen = clase_resumen($alumnos);
+
+// Borrador tras un error de validación (para no perder lo escrito)
+$borrador = null;
+if (isset($_SESSION['cal_borrador'])) {
+    if ($clase && $_SESSION['cal_borrador']['clase'] === clase_key((int)$clase['materia_id'], (int)$clase['grupo_id'])) {
+        $borrador = $_SESSION['cal_borrador']['cal'];
+    }
+    unset($_SESSION['cal_borrador']);
 }
+
+$acciones = '';
+if ($clase) {
+    $q = http_build_query(['materia_id' => $clase['materia_id'], 'grupo_id' => $clase['grupo_id']]);
+    $acciones = '<a class="btn btn-secondary" href="' . e(base_url('maestro/reportes.php?' . $q)) . '">' . icon('chart') . 'Ver reporte</a>';
+}
+
+layout_start('Calificaciones', 'alumnos', [
+    'subtitle' => $clase ? clase_label($clase) : 'Captura de calificaciones por unidad',
+    'actions'  => $acciones,
+    'styles'   => ['css/docente.css'],
+]);
 ?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Alumnos y Calificaciones - Panel del Maestro</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        
-        .sidebar {
-            width: 280px;
-            background: white;
-            border-right: 1px solid #e0e0e0;
-            position: fixed;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-        .sidebar-header {
-            padding: 20px;
-            text-align: center;
-            border-bottom: 1px solid #e0e0e0;
-        }
-        .logo-img {
-            width: 100%;
-            max-height: 60px;
-            object-fit: contain;
-            margin-bottom: 10px;
-        }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.1rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.7rem; }
-        .sidebar-nav {
-            flex: 1;
-            padding: 16px 12px;
-            overflow-y: auto;
-        }
-        .nav-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 10px 16px;
-            color: #404040;
-            text-decoration: none;
-            border-radius: 8px;
-            margin-bottom: 2px;
-        }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer {
-            padding: 16px;
-            border-top: 1px solid #e0e0e0;
-        }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar {
-            width: 40px;
-            height: 40px;
-            border-radius: 50%;
-            object-fit: cover;
-        }
-        
-        .main-content {
-            margin-left: 280px;
-            padding: 24px;
-            width: 100%;
-        }
-        .user-profile-card {
-            background: white;
-            border-radius: 12px;
-            padding: 15px 20px;
-            margin-bottom: 24px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 15px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-        }
-        .user-profile-info {
-            display: flex;
-            align-items: center;
-            gap: 15px;
-        }
-        .profile-avatar {
-            width: 50px;
-            height: 50px;
-            border-radius: 50%;
-            object-fit: cover;
-        }
-        .profile-details p { margin: 2px 0; }
-        .profile-details .name { font-weight: bold; font-size: 1.1rem; }
-        .profile-details .role { color: #2c5f2d; font-size: 0.8rem; }
-        .logout-btn {
-            background: #ffebee;
-            color: #c62828;
-            padding: 8px 16px;
-            border-radius: 8px;
-            text-decoration: none;
-        }
-        
-        .card {
-            background: white;
-            border-radius: 12px;
-            padding: 24px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-            margin-bottom: 24px;
-        }
-        .materia-selector {
-            display: flex;
-            gap: 10px;
-            flex-wrap: wrap;
-            margin-bottom: 20px;
-        }
-        .materia-btn {
-            background: #e0e0e0;
-            padding: 10px 20px;
-            border: none;
-            border-radius: 8px;
-            cursor: pointer;
-            text-decoration: none;
-            color: #333;
-            transition: all 0.2s;
-        }
-        .materia-btn:hover { background: #ccc; }
-        .materia-btn.active {
-            background: #2c5f2d;
-            color: white;
-        }
-        .calificacion-input {
-            width: 70px;
-            padding: 6px;
-            text-align: center;
-            border: 1px solid #ddd;
-            border-radius: 5px;
-        }
-        .btn-save {
-            background: #2c5f2d;
-            color: white;
-            padding: 10px 20px;
-            border: none;
-            border-radius: 8px;
-            cursor: pointer;
-            margin-top: 20px;
-        }
-        .btn-save:hover { background: #1e3a1e; }
-        .alert-success {
-            background: #e8f5e9;
-            color: #2e7d32;
-            padding: 12px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-        }
-        .alert-error {
-            background: #ffebee;
-            color: #c62828;
-            padding: 12px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-        }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }
-        th { background: #f5f5f5; }
-        .aprobada { background: #e8f5e9; }
-        .reprobada { background: #ffebee; }
-        .promedio { font-weight: bold; }
-        .acciones-calif {
-            display: flex;
-            gap: 5px;
-            justify-content: center;
-        }
-        .btn-edit-calif {
-            background: #fff3e0;
-            color: #f57c00;
-            border: none;
-            border-radius: 5px;
-            padding: 4px 8px;
-            cursor: pointer;
-            font-size: 12px;
-            text-decoration: none;
-            display: inline-block;
-        }
-        .btn-edit-calif:hover { background: #ffe0b2; }
-        .btn-delete-calif {
-            background: #ffebee;
-            color: #c62828;
-            border: none;
-            border-radius: 5px;
-            padding: 4px 8px;
-            cursor: pointer;
-            font-size: 12px;
-            text-decoration: none;
-            display: inline-block;
-        }
-        .btn-delete-calif:hover { background: #ffcdd2; }
-        
-        /* Modal */
-        .modal {
-            display: none;
-            position: fixed;
-            z-index: 1000;
-            left: 0;
-            top: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0,0,0,0.5);
-        }
-        .modal-content {
-            background: white;
-            margin: 10% auto;
-            max-width: 400px;
-            border-radius: 12px;
-            animation: modalSlide 0.3s ease;
-        }
-        @keyframes modalSlide {
-            from { transform: translateY(-50px); opacity: 0; }
-            to { transform: translateY(0); opacity: 1; }
-        }
-        .modal-header {
-            padding: 20px 24px;
-            border-bottom: 1px solid #e0e0e0;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        .modal-header h3 { font-size: 1.1rem; }
-        .close {
-            font-size: 24px;
-            cursor: pointer;
-            color: #737373;
-        }
-        .modal-body { padding: 24px; }
-        .form-group { margin-bottom: 16px; }
-        .form-group label { display: block; margin-bottom: 6px; font-weight: 500; }
-        .form-group input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 8px; }
-        .form-buttons { display: flex; gap: 12px; margin-top: 20px; }
-        .btn-primary { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; }
-        .btn-secondary { background: #f5f5f5; color: #404040; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; }
-        
-        @media (max-width: 768px) {
-            .sidebar { width: 80px; }
-            .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; }
-            .logo-img { display: none; }
-            .main-content { margin-left: 80px; }
-            .calificacion-input { width: 50px; }
-        }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <?php include 'sidebar.php'; ?>
-    
-    <main class="main-content">
-        <div class="user-profile-card">
-            <div class="user-profile-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="profile-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div class="profile-details">
-                    <p class="name"><?php echo $_SESSION['nombre']; ?></p>
-                    <p class="role">Maestro</p>
-                    <p><?php echo $_SESSION['email'] ?? ''; ?></p>
-                </div>
-            </div>
-            
-        
-        <?php if($mensaje): ?>
-            <div class="alert-success"><?php echo $mensaje; ?></div>
-        <?php endif; ?>
-        <?php if($error): ?>
-            <div class="alert-error"><?php echo $error; ?></div>
-        <?php endif; ?>
-        
-        <div class="card">
-            <h2>👨‍🎓 Alumnos y Calificaciones</h2>
-            <br>
-            
-            <div class="materia-selector">
-                <?php foreach($materias as $m): ?>
-                    <a href="?materia_id=<?php echo $m['materia_id']; ?>" 
-                       class="materia-btn <?php echo $materia_seleccionada == $m['materia_id'] ? 'active' : ''; ?>">
-                        📖 <?php echo $m['materia_nombre']; ?> (<?php echo $m['grupo_nombre']; ?>)
-                    </a>
+<?php if ($ajena): ?>
+    <div class="alert alert-error" role="alert"><?= icon('alert-circle') ?><div>La clase solicitada no existe o no la impartes. Elige una de tus clases.</div></div>
+<?php endif; ?>
+
+<?php if (!$clases): ?>
+    <section class="card"><div class="empty"><?= icon('book') ?><h3>Sin clases asignadas</h3><p>Cuando el administrador te asigne materias podrás capturar calificaciones aquí.</p></div></section>
+<?php else: ?>
+<section class="card no-print">
+    <div class="card-body">
+        <form method="get" class="toolbar">
+            <label for="clase" class="label">Clase</label>
+            <select id="clase" name="clase" class="select" data-autosubmit style="max-width:420px">
+                <?php if (!$clase): ?><option value="">Elige una clase</option><?php endif; ?>
+                <?php foreach ($clases as $c): $k = clase_key((int)$c['materia_id'], (int)$c['grupo_id']); ?>
+                    <option value="<?= e($k) ?>"<?= $clase && $k === clase_key((int)$clase['materia_id'], (int)$clase['grupo_id']) ? ' selected' : '' ?>>
+                        <?= e(clase_label($c)) ?> (<?= (int)$c['alumnos'] ?> alumnos)
+                    </option>
                 <?php endforeach; ?>
-            </div>
-            
-            <?php if(!empty($alumnos)): ?>
-                <h3><?php echo $materia_nombre; ?> - Grupo <?php echo $grupo_nombre; ?></h3>
-                <br>
-                
-                <div style="overflow-x: auto;">
-                    <form method="POST" id="formCalificaciones">
-                        <input type="hidden" name="materia_id" value="<?php echo $materia_seleccionada; ?>">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Alumno</th>
-                                    <th>Matrícula</th>
-                                    <?php for($u = 1; $u <= 6; $u++): ?>
-                                        <th>Unidad <?php echo $u; ?></th>
-                                    <?php endfor; ?>
-                                    <th>Promedio</th>
-                                    <th>Estado</th>
-                                    <th>Acciones</th>
-                                </thead>
-                                <tbody>
-                                    <?php foreach($alumnos as $alumno): ?>
-                                        <?php
-                                        $suma = 0;
-                                        for($u = 1; $u <= 6; $u++) {
-                                            $calif = $calificaciones_existentes[$alumno['id']][$materia_seleccionada][$u] ?? null;
-                                            if($calif !== null) $suma += $calif;
-                                        }
-                                        $promedio = $suma / 6;
-                                        $estado = $promedio >= 6 ? 'APROBADO' : 'REPROBADO';
-                                        $clase_fila = $estado == 'APROBADO' ? 'aprobada' : 'reprobada';
-                                        ?>
-                                        <tr class="<?php echo $clase_fila; ?>">
-                                            <td>
-                                                <?php echo $alumno['nombre'] . ' ' . $alumno['apellido']; ?>
-                                                <input type="hidden" name="alumno_id" value="<?php echo $alumno['id']; ?>">
-                                            </td>
-                                            <td><?php echo $alumno['matricula']; ?></td>
-                                            <?php for($u = 1; $u <= 6; $u++): ?>
-                                                <td style="text-align: center;">
-                                                    <?php 
-                                                    $calif_actual = $calificaciones_existentes[$alumno['id']][$materia_seleccionada][$u] ?? '';
-                                                    if($calif_actual !== ''): 
-                                                    ?>
-                                                        <span class="calif-valor" id="calif-<?php echo $alumno['id']; ?>-<?php echo $u; ?>">
-                                                            <?php echo number_format($calif_actual, 1); ?>
-                                                        </span>
-                                                        <br>
-                                                        <div class="acciones-calif" style="margin-top: 5px;">
-                                                            <a href="?edit_alumno=<?php echo $alumno['id']; ?>&edit_materia=<?php echo $materia_seleccionada; ?>&edit_unidad=<?php echo $u; ?>" 
-                                                               class="btn-edit-calif" 
-                                                               onclick="return false;"
-                                                               data-alumno="<?php echo $alumno['id']; ?>"
-                                                               data-materia="<?php echo $materia_seleccionada; ?>"
-                                                               data-unidad="<?php echo $u; ?>"
-                                                               data-calif="<?php echo $calif_actual; ?>">
-                                                                ✏️
-                                                            </a>
-                                                            <a href="?eliminar_calif=1&alumno_id=<?php echo $alumno['id']; ?>&materia_id=<?php echo $materia_seleccionada; ?>&unidad=<?php echo $u; ?>" 
-                                                               class="btn-delete-calif"
-                                                               onclick="return confirm('¿Eliminar esta calificación?')">
-                                                                🗑️
-                                                            </a>
-                                                        </div>
-                                                    <?php else: ?>
-                                                        <span class="calif-valor" id="calif-<?php echo $alumno['id']; ?>-<?php echo $u; ?>">-</span>
-                                                        <br>
-                                                        <div class="acciones-calif" style="margin-top: 5px;">
-                                                            <a href="?edit_alumno=<?php echo $alumno['id']; ?>&edit_materia=<?php echo $materia_seleccionada; ?>&edit_unidad=<?php echo $u; ?>" 
-                                                               class="btn-edit-calif"
-                                                               onclick="return false;"
-                                                               data-alumno="<?php echo $alumno['id']; ?>"
-                                                               data-materia="<?php echo $materia_seleccionada; ?>"
-                                                               data-unidad="<?php echo $u; ?>"
-                                                               data-calif="">
-                                                                ➕ Agregar
-                                                            </a>
-                                                        </div>
-                                                    <?php endif; ?>
-                                                    <input type="hidden" name="unidad_<?php echo $u; ?>" value="<?php echo $calif_actual; ?>">
-                                                </td>
-                                            <?php endfor; ?>
-                                            <td class="promedio"><?php echo number_format($promedio, 2); ?></td>
-                                            <td><?php echo $estado; ?></td>
-                                            <td>
-                                                <button type="submit" name="guardar_todas" form="formCalificaciones" 
-                                                        class="btn-edit-calif" style="background: #e8f5e9;"
-                                                        onclick="document.getElementById('alumno_id_<?php echo $alumno['id']; ?>').value = <?php echo $alumno['id']; ?>">
-                                                    💾 Guardar Todo
-                                                </button>
-                                                <input type="hidden" name="alumno_id" id="alumno_id_<?php echo $alumno['id']; ?>" value="<?php echo $alumno['id']; ?>">
-                                            </td>
-                                        </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                        </table>
-                    </form>
-                </div>
-            <?php else: ?>
-                <p>No hay alumnos inscritos en esta materia.</p>
-            <?php endif; ?>
-        </div>
-    </main>
-</div>
-
-<!-- Modal para editar calificación -->
-<div id="editModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h3>✏️ Editar Calificación</h3>
-            <span class="close" onclick="cerrarModal()">&times;</span>
-        </div>
-        <div class="modal-body">
-            <form method="POST" action="">
-                <input type="hidden" name="editar_calif" value="1">
-                <input type="hidden" name="alumno_id" id="modal_alumno_id">
-                <input type="hidden" name="materia_id" id="modal_materia_id">
-                <input type="hidden" name="unidad" id="modal_unidad">
-                
-                <div class="form-group">
-                    <label>📚 Materia:</label>
-                    <input type="text" id="modal_materia_nombre" readonly style="background: #f5f5f5;">
-                </div>
-                <div class="form-group">
-                    <label>👨‍🎓 Alumno:</label>
-                    <input type="text" id="modal_alumno_nombre" readonly style="background: #f5f5f5;">
-                </div>
-                <div class="form-group">
-                    <label>📊 Unidad:</label>
-                    <input type="text" id="modal_unidad_num" readonly style="background: #f5f5f5;">
-                </div>
-                <div class="form-group">
-                    <label>🎯 Calificación (0-10):</label>
-                    <input type="number" step="0.1" min="0" max="10" name="calificacion" id="modal_calificacion" required>
-                </div>
-                
-                <div class="form-buttons">
-                    <button type="submit" class="btn-primary">💾 Guardar Cambios</button>
-                    <button type="button" class="btn-secondary" onclick="cerrarModal()">Cancelar</button>
-                </div>
-            </form>
-        </div>
+            </select>
+            <noscript><button class="btn btn-secondary">Ver</button></noscript>
+        </form>
     </div>
+</section>
+
+<?php if ($clase): ?>
+<div class="stats">
+    <div class="stat"><div class="stat-icon"><?= icon('users') ?></div><div><div class="stat-value"><?= $resumen['total'] ?></div><div class="stat-label">Alumnos</div></div></div>
+    <div class="stat"><div class="stat-icon"><?= icon('check-circle') ?></div><div><div class="stat-value"><?= $resumen['aprobados'] ?></div><div class="stat-label">Aprobados</div></div></div>
+    <div class="stat"><div class="stat-icon danger"><?= icon('alert-circle') ?></div><div><div class="stat-value"><?= $resumen['reprobados'] ?></div><div class="stat-label">Reprobados</div></div></div>
+    <div class="stat"><div class="stat-icon info"><?= icon('award') ?></div><div><div class="stat-value"><?= e(nota_texto($resumen['promedio'])) ?></div><div class="stat-label">Promedio del grupo</div></div></div>
 </div>
 
-<script>
-// Datos de los alumnos para el modal
-const alumnos = <?php 
-    $alumnos_data = [];
-    foreach($alumnos as $a) {
-        $alumnos_data[$a['id']] = $a['nombre'] . ' ' . $a['apellido'];
-    }
-    echo json_encode($alumnos_data);
-?>;
+<section class="card">
+    <div class="card-header">
+        <div>
+            <h2><?= e($clase['materia']) ?> — <?= e($clase['grupo']) ?></h2>
+            <p>Calificaciones de 0 a 10. Deja una unidad vacía para borrarla. Aprueba con promedio de <?= e(number_format(CALIFICACION_APROBATORIA, 1)) ?> o más.</p>
+        </div>
+        <?php if ($alumnos): ?>
+            <div class="input-icon no-print" style="min-width:220px">
+                <?= icon('search') ?>
+                <input type="search" class="input" placeholder="Buscar alumno" aria-label="Buscar alumno" data-filter="#tabla-calificaciones">
+            </div>
+        <?php endif; ?>
+    </div>
 
-const materiaNombre = "<?php echo $materia_nombre; ?>";
-
-function abrirModal(alumnoId, materiaId, unidad, califActual) {
-    document.getElementById('modal_alumno_id').value = alumnoId;
-    document.getElementById('modal_materia_id').value = materiaId;
-    document.getElementById('modal_unidad').value = unidad;
-    document.getElementById('modal_calificacion').value = califActual;
-    document.getElementById('modal_alumno_nombre').value = alumnos[alumnoId] || 'Desconocido';
-    document.getElementById('modal_materia_nombre').value = materiaNombre;
-    document.getElementById('modal_unidad_num').value = unidad;
-    document.getElementById('editModal').style.display = 'block';
-}
-
-function cerrarModal() {
-    document.getElementById('editModal').style.display = 'none';
-}
-
-// Configurar los botones de editar
-document.querySelectorAll('.btn-edit-calif[data-alumno]').forEach(btn => {
-    btn.addEventListener('click', function(e) {
-        e.preventDefault();
-        const alumnoId = this.getAttribute('data-alumno');
-        const materiaId = this.getAttribute('data-materia');
-        const unidad = this.getAttribute('data-unidad');
-        const calif = this.getAttribute('data-calif');
-        abrirModal(alumnoId, materiaId, unidad, calif);
-    });
-});
-
-// Cerrar modal haciendo clic fuera
-window.onclick = function(event) {
-    if (event.target == document.getElementById('editModal')) {
-        cerrarModal();
-    }
-}
-</script>
-</body>
-</html>
+    <?php if (!$alumnos): ?>
+        <div class="empty"><?= icon('users') ?><h3>Sin alumnos inscritos</h3><p>Aún no hay alumnos inscritos en esta materia para este grupo.</p></div>
+    <?php else: ?>
+        <?php if ($borrador): ?>
+            <div class="card-body"><div class="alert alert-warning" role="status"><?= icon('alert-triangle') ?><div>Se muestran los valores que escribiste; corrige los marcados y vuelve a guardar.</div></div></div>
+        <?php endif; ?>
+        <form method="post" id="form-calificaciones" data-calificaciones novalidate>
+            <?= csrf_field() ?>
+            <input type="hidden" name="materia_id" value="<?= (int)$clase['materia_id'] ?>">
+            <input type="hidden" name="grupo_id" value="<?= (int)$clase['grupo_id'] ?>">
+            <div class="table-wrap">
+                <table class="table table-grades" id="tabla-calificaciones">
+                    <thead>
+                        <tr>
+                            <th>Alumno</th>
+                            <?php for ($u = 1; $u <= UNIDADES; $u++): ?><th class="text-center">U<?= $u ?></th><?php endfor; ?>
+                            <th class="text-center">Promedio</th>
+                            <th>Estado</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    <?php foreach ($alumnos as $a):
+                        $nombre = trim($a['apellido'] . ' ' . $a['nombre']); ?>
+                        <tr data-alumno>
+                            <td>
+                                <div class="person">
+                                    <img class="avatar avatar-sm" src="<?= e(avatar_url($a['foto'])) ?>" alt="">
+                                    <div><strong><?= e($nombre) ?></strong><span><?= e($a['matricula'] ?: 'Sin matrícula') ?><?= $a['estado'] !== 'vigente' ? ' · Inactivo' : '' ?></span></div>
+                                </div>
+                            </td>
+                            <?php for ($u = 1; $u <= UNIDADES; $u++):
+                                $val = $borrador !== null && isset($borrador[$a['id']][$u]) && is_string($borrador[$a['id']][$u])
+                                    ? $borrador[$a['id']][$u] : nota_input($a['u'][$u]);
+                                $invalido = $borrador !== null && $val !== '' && (!is_numeric(str_replace(',', '.', $val)) || (float)str_replace(',', '.', $val) < 0 || (float)str_replace(',', '.', $val) > 10); ?>
+                                <td class="text-center">
+                                    <input type="number" class="input input-grade<?= $invalido ? ' is-invalid' : '' ?>" name="cal[<?= (int)$a['id'] ?>][<?= $u ?>]"
+                                           value="<?= e($val) ?>" min="0" max="10" step="0.1" inputmode="decimal"
+                                           aria-label="<?= e($nombre) ?>, unidad <?= $u ?>">
+                                </td>
+                            <?php endfor; ?>
+                            <td class="text-center"><strong data-promedio><?= e(nota_texto($a['promedio'])) ?></strong></td>
+                            <td data-estado><?= badge($a['estado_texto'], $a['estado_tipo']) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-footer form-actions">
+                <span class="muted small" data-cambios></span>
+                <a class="btn btn-ghost" href="<?= e(base_url('maestro/alumnos.php?' . http_build_query(['materia_id' => $clase['materia_id'], 'grupo_id' => $clase['grupo_id']]))) ?>">Descartar cambios</a>
+                <button type="submit" class="btn btn-primary"><?= icon('check') ?>Guardar cambios</button>
+            </div>
+        </form>
+    <?php endif; ?>
+</section>
+<?php endif; ?>
+<?php endif; ?>
+<script src="<?= e(asset('js/docente.js')) ?>" defer></script>
+<?php layout_end(); ?>
