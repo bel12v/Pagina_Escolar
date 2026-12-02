@@ -1,52 +1,44 @@
 <?php
 // controllers/UsuarioController.php
+// Traduce las peticiones de api/usuarios.php a llamadas del modelo y responde en JSON.
+// Requiere includes/bootstrap.php cargado (usa json_response()).
+
+require_once __DIR__ . '/../models/usuario.php';
 
 class UsuarioController {
-    private $usuarioModel;
+    private Usuario $usuarioModel;
 
-    public function __construct($db) {
-        require_once __DIR__ . '/../models/Usuario.php';
+    public function __construct(PDO $db) {
         $this->usuarioModel = new Usuario($db);
     }
 
-    // Manejar peticiones GET
-    public function get($id = null) {
-        header("Content-Type: application/json; charset=UTF-8");
-        
+    // GET /api/usuarios.php[?id=N]
+    public function get(?int $id = null): never {
         if ($id) {
             $usuario = $this->usuarioModel->obtenerPorId($id);
-            if ($usuario) {
-                echo json_encode(["status" => "success", "data" => $usuario]);
-            } else {
-                http_response_code(404);
-                echo json_encode(["status" => "error", "message" => "Usuario no encontrado"]);
+            if (!$usuario) {
+                json_response(['status' => 'error', 'message' => 'Usuario no encontrado'], 404);
             }
-        } else {
-            $usuarios = $this->usuarioModel->obtenerTodos();
-            echo json_encode(["status" => "success", "data" => $usuarios]);
+            json_response(['status' => 'success', 'data' => $usuario]);
         }
+        json_response(['status' => 'success', 'data' => $this->usuarioModel->obtenerTodos()]);
     }
 
-    // Manejar peticiones POST (Crear)
-    public function post($datos) {
-        header("Content-Type: application/json; charset=UTF-8");
-        
-        // Validación básica
-        if (!isset($datos['nombre']) || !isset($datos['email']) || !isset($datos['rol'])) {
-            http_response_code(400);
-            echo json_encode(["status" => "error", "message" => "Faltan datos obligatorios"]);
-            return;
+    // POST: crear
+    public function post(array $datos): never {
+        try {
+            $nuevoId = $this->usuarioModel->crear($datos);
+        } catch (DomainException $e) {          // duplicado (clave o correo)
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 409);
+        } catch (InvalidArgumentException $e) {  // datos inválidos
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 422);
+        } catch (PDOException $e) {
+            error_log('api/usuarios: ' . $e->getMessage());
+            if ($e->getCode() === '23000') {
+                json_response(['status' => 'error', 'message' => 'El correo o la matrícula ya están registrados.'], 409);
+            }
+            json_response(['status' => 'error', 'message' => 'Error interno al crear el usuario.'], 500);
         }
-
-        $nuevoId = $this->usuarioModel->crear($datos);
-        
-        if ($nuevoId) {
-            http_response_code(201);
-            echo json_encode(["status" => "success", "message" => "Usuario creado", "id" => $nuevoId]);
-        } else {
-            http_response_code(500);
-            echo json_encode(["status" => "error", "message" => "Error al crear el usuario"]);
-        }
+        json_response(['status' => 'success', 'message' => 'Usuario creado', 'data' => $this->usuarioModel->obtenerPorId($nuevoId)], 201);
     }
 }
-?>

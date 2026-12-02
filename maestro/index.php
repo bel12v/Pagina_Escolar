@@ -1,201 +1,150 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'docente') { 
-    header("Location: ../login.php"); 
-    exit(); 
-}
-require_once '../config/db.php';
+require_once __DIR__ . '/../includes/layout.php';
+require_once __DIR__ . '/_docente.php';
+$user = require_role('docente');
+$uid = $user['id'];
 
-$maestro_id = $_SESSION['user_id'];
-
-$stmt = $pdo->prepare("
-    SELECT u.*, m.especialidad 
-    FROM usuarios u 
-    LEFT JOIN maestros m ON u.id = m.id 
+$st = $pdo->prepare("
+    SELECT u.nombre, u.apellido, u.email, u.telefono, u.foto, u.estado, u.fecha_registro, m.especialidad
+    FROM usuarios u LEFT JOIN maestros m ON m.id = u.id
     WHERE u.id = ?
 ");
-$stmt->execute([$maestro_id]);
-$maestro = $stmt->fetch();
+$st->execute([$uid]);
+$perfil = $st->fetch() ?: [];
 
-$stmt = $pdo->prepare("
-    SELECT COUNT(DISTINCT materia_id) as total_materias,
-           COUNT(DISTINCT grupo_id) as total_grupos
-    FROM grupo_materias WHERE maestro_id = ?
+$clases = docente_clases($pdo, $uid);
+
+$st = $pdo->prepare("
+    SELECT COUNT(DISTINCT am.alumno_id)
+    FROM (SELECT DISTINCT materia_id, grupo_id FROM grupo_materias WHERE maestro_id = ?) c
+    JOIN alumno_materias am ON am.materia_id = c.materia_id AND am.grupo_id = c.grupo_id
 ");
-$stmt->execute([$maestro_id]);
-$stats = $stmt->fetch();
+$st->execute([$uid]);
+$totalAlumnos = (int)$st->fetchColumn();
 
-$stmt = $pdo->prepare("
-    SELECT COUNT(DISTINCT am.alumno_id) as total_alumnos
+$totalMaterias = count(array_unique(array_column($clases, 'materia_id')));
+$totalGrupos   = count(array_unique(array_column($clases, 'grupo_id')));
+
+// Próximas clases: las que faltan hoy; si ya no hay (o es fin de semana), las del siguiente día hábil.
+$sesiones = $pdo->prepare("
+    SELECT DISTINCT gm.dia, gm.hora_inicio, gm.hora_fin, gm.salon, gm.materia_id, gm.grupo_id,
+           m.nombre AS materia, g.nombre AS grupo
     FROM grupo_materias gm
-    JOIN alumno_materias am ON gm.materia_id = am.materia_id AND gm.grupo_id = am.grupo_id
-    WHERE gm.maestro_id = ?
+    JOIN materias m ON m.id = gm.materia_id
+    JOIN grupos g   ON g.id = gm.grupo_id
+    WHERE gm.maestro_id = ? AND gm.dia IS NOT NULL
+    ORDER BY gm.hora_inicio
 ");
-$stmt->execute([$maestro_id]);
-$alumnos_stats = $stmt->fetch();
+$sesiones->execute([$uid]);
+$porDia = array_fill_keys(DIAS_SEMANA, []);
+foreach ($sesiones->fetchAll() as $s) {
+    $porDia[$s['dia']][] = $s;
+}
+
+$hoy = dia_hoy();
+$ahora = date('H:i:s');
+$proximas = [];
+$etiquetaDia = '';
+if ($hoy !== null) {
+    $proximas = array_values(array_filter($porDia[$hoy], static fn($s) => ($s['hora_fin'] ?? '23:59:59') >= $ahora));
+    $etiquetaDia = 'Hoy, ' . $hoy;
+}
+if (!$proximas) {
+    $idx = $hoy !== null ? array_search($hoy, DIAS_SEMANA, true) : -1;
+    for ($i = 1; $i <= 5; $i++) {
+        $dia = DIAS_SEMANA[($idx + $i) % 5];
+        if ($porDia[$dia]) {
+            $proximas = $porDia[$dia];
+            $etiquetaDia = $dia;
+            break;
+        }
+    }
+}
+
+layout_start('Inicio', 'inicio', [
+    'subtitle' => 'Bienvenido(a), ' . trim(($perfil['nombre'] ?? '') . ' ' . ($perfil['apellido'] ?? '')),
+    'actions'  => '<a class="btn btn-primary" href="' . e(base_url('maestro/alumnos.php')) . '">' . icon('edit') . 'Capturar calificaciones</a>',
+]);
 ?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Inicio - Panel del Maestro</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        
-        .sidebar {
-            width: 280px;
-            background: white;
-            border-right: 1px solid #e0e0e0;
-            position: fixed;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-        .sidebar-header {
-            padding: 20px;
-            text-align: center;
-            border-bottom: 1px solid #e0e0e0;
-        }
-        .logo-img {
-            width: 100%;
-            max-height: 60px;
-            object-fit: contain;
-            margin-bottom: 10px;
-        }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.7rem; }
-        .sidebar-nav {
-            flex: 1;
-            padding: 16px 12px;
-            overflow-y: auto;
-        }
-        .nav-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 10px 16px;
-            color: #404040;
-            text-decoration: none;
-            border-radius: 8px;
-            margin-bottom: 2px;
-        }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer {
-            padding: 16px;
-            border-top: 1px solid #e0e0e0;
-        }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar {
-            width: 40px;
-            height: 40px;
-            border-radius: 50%;
-            object-fit: cover;
-        }
-        
-        .main-content {
-            margin-left: 280px;
-            padding: 24px;
-            width: 100%;
-        }
-        .user-profile-card {
-            background: white;
-            border-radius: 12px;
-            padding: 15px 20px;
-            margin-bottom: 24px;
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 15px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-        }
-        .user-profile-info {
-            display: flex;
-            align-items: center;
-            gap: 15px;
-        }
-        .profile-avatar {
-            width: 50px;
-            height: 50px;
-            border-radius: 50%;
-            object-fit: cover;
-        }
-        .profile-details p { margin: 2px 0; }
-        .profile-details .name { font-weight: bold; font-size: 1.1rem; }
-        .profile-details .role { color: #2c5f2d; font-size: 0.8rem; }
-        
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 20px;
-            margin-bottom: 24px;
-        }
-        .stat-card {
-            background: white;
-            padding: 20px;
-            border-radius: 12px;
-            text-align: center;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-        }
-        .stat-number { font-size: 32px; font-weight: bold; color: #2c5f2d; }
-        .stat-label { color: #666; margin-top: 8px; }
-        
-        .info-card {
-            background: white;
-            border-radius: 12px;
-            padding: 24px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-        }
-        .info-row {
-            display: flex;
-            padding: 12px 0;
-            border-bottom: 1px solid #e0e0e0;
-        }
-        .info-label { width: 150px; font-weight: 600; color: #555; }
-        .info-value { flex: 1; color: #333; }
-        .info-value.verde { color: #2c5f2d; font-weight: bold; }
-        
-        @media (max-width: 768px) {
-            .sidebar { width: 80px; }
-            .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; }
-            .logo-img { display: none; }
-            .main-content { margin-left: 80px; }
-            .info-label { width: 100px; }
-        }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <?php include 'sidebar.php'; ?>
-    
-    <main class="main-content">
-        <div class="user-profile-card">
-            <div class="user-profile-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="profile-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div class="profile-details">
-                    <p class="name"><?php echo $maestro['nombre'] . ' ' . ($maestro['apellido'] ?? ''); ?></p>
-                    <p class="role"><?php echo $maestro['especialidad'] ?? 'Docente'; ?></p>
-                    <p><?php echo $maestro['email']; ?></p>
-                </div>
-            </div>
-        </div>
-        
-        <div class="stats">
-            <div class="stat-card"><div class="stat-number"><?php echo $stats['total_materias'] ?? 0; ?></div><div class="stat-label">📚 Materias Asignadas</div></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $stats['total_grupos'] ?? 0; ?></div><div class="stat-label">👥 Grupos</div></div>
-            <div class="stat-card"><div class="stat-number"><?php echo $alumnos_stats['total_alumnos'] ?? 0; ?></div><div class="stat-label">👨‍🎓 Alumnos Totales</div></div>
-        </div>
-        
-        <div class="info-card">
-            <div class="info-row"><div class="info-label">👨‍🏫 Nombre completo:</div><div class="info-value"><?php echo $maestro['nombre'] . ' ' . ($maestro['apellido'] ?? ''); ?></div></div>
-            <div class="info-row"><div class="info-label">📧 Correo electrónico:</div><div class="info-value"><?php echo $maestro['email']; ?></div></div>
-            <div class="info-row"><div class="info-label">📞 Teléfono:</div><div class="info-value"><?php echo $maestro['telefono'] ?? 'No registrado'; ?></div></div>
-            <div class="info-row"><div class="info-label">🎓 Especialidad:</div><div class="info-value verde"><?php echo $maestro['especialidad'] ?? 'No asignada'; ?></div></div>
-            <div class="info-row"><div class="info-label">📅 Fecha de registro:</div><div class="info-value"><?php echo date('d/m/Y', strtotime($maestro['fecha_registro'])); ?></div></div>
-            <div class="info-row"><div class="info-label">📊 Estado:</div><div class="info-value <?php echo $maestro['estado'] == 'vigente' ? 'verde' : ''; ?>"><?php echo $maestro['estado'] == 'vigente' ? '✅ Activo' : '❌ Inactivo'; ?></div></div>
-        </div>
-    </main>
+<div class="stats">
+    <div class="stat"><div class="stat-icon"><?= icon('clipboard') ?></div><div><div class="stat-value"><?= count($clases) ?></div><div class="stat-label">Clases</div></div></div>
+    <div class="stat"><div class="stat-icon info"><?= icon('book') ?></div><div><div class="stat-value"><?= $totalMaterias ?></div><div class="stat-label">Materias</div></div></div>
+    <div class="stat"><div class="stat-icon"><?= icon('layers') ?></div><div><div class="stat-value"><?= $totalGrupos ?></div><div class="stat-label">Grupos</div></div></div>
+    <div class="stat"><div class="stat-icon warning"><?= icon('student') ?></div><div><div class="stat-value"><?= $totalAlumnos ?></div><div class="stat-label">Alumnos</div></div></div>
 </div>
-</body>
-</html>
+
+<div class="grid grid-sidebar">
+    <section class="card">
+        <div class="card-header">
+            <div><h2>Mis clases</h2><p>Materias que impartes por grupo</p></div>
+            <a class="btn btn-secondary btn-sm" href="<?= e(base_url('maestro/horario.php')) ?>"><?= icon('calendar') ?>Ver horario</a>
+        </div>
+        <?php if (!$clases): ?>
+            <div class="empty"><?= icon('book') ?><h3>Sin clases asignadas</h3><p>Pide al administrador que te asigne materias.</p></div>
+        <?php else: ?>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>Materia</th><th>Grupo</th><th class="text-center">Alumnos</th><th class="text-center">Sesiones/semana</th><th></th></tr></thead>
+                    <tbody>
+                    <?php foreach ($clases as $c):
+                        $q = http_build_query(['materia_id' => $c['materia_id'], 'grupo_id' => $c['grupo_id']]); ?>
+                        <tr>
+                            <td><strong><?= e($c['materia']) ?></strong><?php if ($c['clave']): ?> <span class="muted small"><?= e($c['clave']) ?></span><?php endif; ?></td>
+                            <td class="nowrap"><?= e($c['grupo']) ?></td>
+                            <td class="text-center"><?= (int)$c['alumnos'] ?></td>
+                            <td class="text-center"><?= (int)$c['sesiones'] ?></td>
+                            <td class="actions">
+                                <a class="btn btn-secondary btn-sm" href="<?= e(base_url('maestro/alumnos.php?' . $q)) ?>"><?= icon('edit') ?>Calificar</a>
+                                <a class="icon-btn" title="Reporte" aria-label="Reporte de <?= e(clase_label($c)) ?>" href="<?= e(base_url('maestro/reportes.php?' . $q)) ?>"><?= icon('chart') ?></a>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php endif; ?>
+    </section>
+
+    <div>
+        <section class="card">
+            <div class="card-header"><div><h2>Próximas clases</h2><?php if ($etiquetaDia): ?><p><?= e($etiquetaDia) ?></p><?php endif; ?></div></div>
+            <?php if (!$proximas): ?>
+                <div class="empty"><?= icon('clock') ?><h3>Sin clases programadas</h3></div>
+            <?php else: ?>
+                <div class="table-wrap">
+                    <table class="table">
+                        <tbody>
+                        <?php foreach ($proximas as $s): ?>
+                            <tr>
+                                <td class="nowrap"><strong><?= e(hora($s['hora_inicio'])) ?></strong><br><span class="muted small"><?= e(hora($s['hora_fin'])) ?></span></td>
+                                <td><?= e($s['materia']) ?><br><span class="muted small"><?= e($s['grupo']) ?><?= $s['salon'] ? ' · Salón ' . e($s['salon']) : '' ?></span></td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endif; ?>
+        </section>
+
+        <section class="card">
+            <div class="card-header"><h2>Mi perfil</h2></div>
+            <div class="card-body">
+                <div class="profile-head mb">
+                    <img class="avatar avatar-lg" src="<?= e(avatar_url($perfil['foto'] ?? null)) ?>" alt="">
+                    <div>
+                        <h2><?= e(trim(($perfil['nombre'] ?? '') . ' ' . ($perfil['apellido'] ?? ''))) ?></h2>
+                        <p class="muted"><?= e($perfil['especialidad'] ?: 'Docente') ?></p>
+                        <?= ($perfil['estado'] ?? '') === 'vigente' ? badge('Activo', 'success') : badge('Inactivo', 'neutral') ?>
+                    </div>
+                </div>
+                <dl class="dl">
+                    <div><dt>Correo</dt><dd><?= e($perfil['email'] ?? '') ?></dd></div>
+                    <div><dt>Teléfono</dt><dd><?= e($perfil['telefono'] ?: 'No registrado') ?></dd></div>
+                    <div><dt>Especialidad</dt><dd><?= e($perfil['especialidad'] ?: 'No asignada') ?></dd></div>
+                    <div><dt>Registro</dt><dd><?= e(fecha($perfil['fecha_registro'] ?? null)) ?></dd></div>
+                </dl>
+            </div>
+        </section>
+    </div>
+</div>
+<?php layout_end(); ?>

@@ -1,0 +1,8 @@
+/* Módulo Personas (usuarios, alumnos, maestros) */
+.personas-seccion[hidden] { display: none; }
+.personas-seccion > .card-header, .card-header.sep { border-top: 1px solid var(--border); }
+.personas-filtros { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.personas-filtros .select { width: auto; min-width: 160px; }
+.personas-perfil { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.table .actions form { display: inline-flex; margin: 0; }
+.personas-tabs { margin: 0; border: 0; }

@@ -1,0 +1,13 @@
+/* Panel del docente: tabla de captura de calificaciones */
+.table-grades td, .table-grades th { padding-left: 8px; padding-right: 8px; }
+.table-grades .input-grade { width: 64px; -moz-appearance: textfield; }
+.table-grades .input-grade::-webkit-outer-spin-button,
+.table-grades .input-grade::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.input-grade.is-changed { border-color: var(--gold-500); background: #fffbeb; }
+.input-grade.is-invalid { border-color: var(--danger-600); background: var(--danger-100); }
+.nota-baja { color: var(--danger-700); font-weight: 600; }
+.card-footer.form-actions { margin-top: 0; align-items: center; }
+.card-footer [data-cambios] { margin-right: auto; }
+@media print {
+    .table-grades .input-grade { border: 0; background: none; width: auto; }
+}

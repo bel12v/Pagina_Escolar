@@ -1,0 +1,11 @@
+# Credenciales locales de la base de datos
+config/db.local.php
+
+# Respaldos y archivos temporales
+*.bak
+*.log
+admin/temp_reporte_*.html
+
+# Caché de métricas de fuentes que genera dompdf al crear PDFs
+libraries/dompdf/dompdf/vendor/dompdf/dompdf/lib/fonts/*.json
+.DS_Store

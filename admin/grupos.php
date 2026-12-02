@@ -1,124 +1,206 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'admin') { header("Location: ../login.php"); exit(); }
-require_once '../config/db.php';
+require_once __DIR__ . '/../includes/layout.php';
+require_role('admin');
 
-$pdo->exec("CREATE TABLE IF NOT EXISTS grupos (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    nombre VARCHAR(20) NOT NULL,
-    grado VARCHAR(10),
-    salon VARCHAR(20)
-)");
+const GRADOS = ['1er Semestre', '2do Semestre', '3er Semestre', '4to Semestre', '5to Semestre', '6to Semestre'];
 
-if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['guardar'])) {
-    $stmt = $pdo->prepare("INSERT INTO grupos (nombre, grado, salon) VALUES (?, ?, ?)");
-    $stmt->execute([$_POST['nombre'], $_POST['grado'], $_POST['salon']]);
+/** Valida el formulario de grupo. Devuelve [datos, error]. */
+function validar_grupo(): array
+{
+    $d = [
+        'nombre' => input_str('nombre'),
+        'grado'  => input_str('grado'),
+        'salon'  => input_str('salon'),
+    ];
+    if ($d['nombre'] === '' || mb_strlen($d['nombre']) > 20) {
+        return [$d, 'El nombre del grupo es obligatorio (máximo 20 caracteres).'];
+    }
+    if (!in_array($d['grado'], GRADOS, true)) {
+        return [$d, 'Selecciona un grado válido.'];
+    }
+    if (mb_strlen($d['salon']) > 20) {
+        return [$d, 'El salón admite hasta 20 caracteres.'];
+    }
+    return [$d, null];
 }
 
-$grupos = $pdo->query("SELECT * FROM grupos ORDER BY id DESC")->fetchAll();
+function nombre_grupo_repetido(PDO $pdo, string $nombre, int $excluir = 0): bool
+{
+    $st = $pdo->prepare('SELECT COUNT(*) FROM grupos WHERE nombre = ? AND id <> ?');
+    $st->execute([$nombre, $excluir]);
+    return (int)$st->fetchColumn() > 0;
+}
+
+// ---------- Acciones (POST + CSRF, PRG) ----------
+if (is_post()) {
+    csrf_verify();
+    $accion = input_str('accion');
+    $id = input_int('id') ?? 0;
+
+    try {
+        if ($accion === 'crear' || $accion === 'editar') {
+            [$d, $error] = validar_grupo();
+            if ($accion === 'editar') {
+                $st = $pdo->prepare('SELECT COUNT(*) FROM grupos WHERE id = ?');
+                $st->execute([$id]);
+                if (!$st->fetchColumn()) $error = 'El grupo no existe.';
+            }
+            if (!$error && nombre_grupo_repetido($pdo, $d['nombre'], $id)) {
+                $error = 'Ya existe un grupo llamado "' . $d['nombre'] . '".';
+            }
+            if ($error) {
+                flash('error', $error);
+            } elseif ($accion === 'crear') {
+                $pdo->prepare('INSERT INTO grupos (nombre, grado, salon) VALUES (?, ?, ?)')
+                    ->execute([$d['nombre'], $d['grado'], $d['salon'] !== '' ? $d['salon'] : null]);
+                flash('success', 'Grupo ' . $d['nombre'] . ' creado.');
+            } else {
+                $pdo->prepare('UPDATE grupos SET nombre = ?, grado = ?, salon = ? WHERE id = ?')
+                    ->execute([$d['nombre'], $d['grado'], $d['salon'] !== '' ? $d['salon'] : null, $id]);
+                flash('success', 'Grupo actualizado.');
+            }
+        } elseif ($accion === 'eliminar') {
+            $st = $pdo->prepare('
+                SELECT g.nombre,
+                       (SELECT COUNT(*) FROM alumnos a WHERE a.grupo_id = g.id) AS alumnos,
+                       (SELECT COUNT(*) FROM grupo_materias gm WHERE gm.grupo_id = g.id) AS sesiones,
+                       (SELECT COUNT(*) FROM alumno_materias am WHERE am.grupo_id = g.id) AS inscripciones,
+                       (SELECT COUNT(*) FROM horarios h WHERE h.grupo_id = g.id) AS horarios
+                FROM grupos g WHERE g.id = ?');
+            $st->execute([$id]);
+            $g = $st->fetch();
+            if (!$g) {
+                flash('error', 'El grupo no existe.');
+            } elseif ($g['alumnos'] || $g['sesiones'] || $g['inscripciones'] || $g['horarios']) {
+                flash('warning', 'No se puede eliminar el grupo ' . $g['nombre'] . ': tiene ' . (int)$g['alumnos'] . ' alumno(s), '
+                    . (int)$g['sesiones'] . ' sesión(es) de materias asignadas y ' . (int)$g['inscripciones']
+                    . ' inscripción(es). Primero reasigna a los alumnos y quita sus materias.');
+            } else {
+                $pdo->prepare('DELETE FROM grupos WHERE id = ?')->execute([$id]);
+                flash('success', 'Grupo ' . $g['nombre'] . ' eliminado.');
+            }
+        } else {
+            flash('error', 'Acción no válida.');
+        }
+    } catch (PDOException $e) {
+        error_log('admin/grupos: ' . $e->getMessage());
+        flash('error', $e->getCode() === '23000'
+            ? 'No se pudo completar: el grupo tiene registros relacionados.'
+            : 'No se pudo completar la operación. Inténtalo de nuevo.');
+    }
+    redirect('admin/grupos.php');
+}
+
+// ---------- Datos ----------
+$grupos = $pdo->query("
+    SELECT g.id, g.nombre, g.grado, g.salon,
+           (SELECT COUNT(*) FROM alumnos a JOIN usuarios u ON u.id = a.id WHERE a.grupo_id = g.id AND u.estado = 'vigente') AS alumnos,
+           (SELECT COUNT(*) FROM alumnos a WHERE a.grupo_id = g.id) AS alumnos_total,
+           (SELECT COUNT(DISTINCT gm.materia_id) FROM grupo_materias gm WHERE gm.grupo_id = g.id) AS materias,
+           (SELECT COUNT(*) FROM grupo_materias gm WHERE gm.grupo_id = g.id) AS sesiones,
+           (SELECT COUNT(*) FROM alumno_materias am WHERE am.grupo_id = g.id) AS inscripciones,
+           (SELECT COUNT(*) FROM horarios h WHERE h.grupo_id = g.id) AS horarios
+    FROM grupos g
+    ORDER BY g.grado, g.nombre
+")->fetchAll();
+
+$jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP;
+
+layout_start('Grupos', 'grupos', [
+    'subtitle' => 'Grupos, grado y salón base',
+    'actions'  => '<button type="button" class="btn btn-primary" data-open="dlgNuevo">' . icon('plus') . 'Nuevo grupo</button>',
+]);
 ?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Gestionar Grupos</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        .sidebar { width: 280px; background: white; border-right: 1px solid #e0e0e0; position: fixed; height: 100vh; }
-        .sidebar-header { padding: 24px; text-align: center; border-bottom: 1px solid #e0e0e0; }
-        .logo-img { height: 50px; width: auto; margin-bottom: 10px; }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.25rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.75rem; }
-        .sidebar-nav { padding: 16px 12px; }
-        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #404040; text-decoration: none; border-radius: 8px; }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer { padding: 16px; border-top: 1px solid #e0e0e0; position: absolute; bottom: 0; width: 100%; }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .main-content { margin-left: 280px; padding: 24px; }
-        .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 15px; }
-        .top-bar h1 { font-size: 1.5rem; }
-        .btn-primary { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-block; }
-        .btn-secondary { background: #6c757d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; }
-        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0; }
-        th { background: #f5f5f5; font-weight: 600; }
-        .form-group { margin-bottom: 16px; }
-        .form-group label { display: block; margin-bottom: 6px; font-weight: 500; }
-        .form-group input { width: 100%; padding: 10px; border: 1px solid #d4d4d4; border-radius: 8px; }
-        @media (max-width: 768px) { .sidebar { width: 80px; } .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; } .logo-img { display: none; } .main-content { margin-left: 80px; } }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <aside class="sidebar">
-        <div class="sidebar-header">
-            <img src="../assets/images/logo.jpeg" alt="COBACH BC" class="logo-img" onerror="this.src='https://placehold.co/50x50/2c5f2d/white?text=COBACH'">
-            <p>Administrador</p>
+<section class="card">
+    <div class="card-header">
+        <div><h2>Grupos registrados</h2><p>Un grupo solo se puede eliminar si no tiene alumnos ni materias asignadas.</p></div>
+        <label class="input-icon"><?= icon('search') ?><input type="search" class="input" placeholder="Buscar grupo" data-filter="#tablaGrupos" aria-label="Buscar grupo"></label>
+    </div>
+    <?php if (!$grupos): ?>
+        <div class="empty"><?= icon('layers') ?><h3>Sin grupos</h3><p>Crea el primer grupo con el botón "Nuevo grupo".</p></div>
+    <?php else: ?>
+        <div class="table-wrap">
+            <table class="table" id="tablaGrupos">
+                <thead><tr><th>Grupo</th><th>Grado</th><th>Salón</th><th class="text-center">Alumnos</th><th class="text-center">Materias</th><th class="text-right">Acciones</th></tr></thead>
+                <tbody>
+                <?php foreach ($grupos as $g):
+                    $bloqueado = $g['alumnos_total'] || $g['sesiones'] || $g['inscripciones'] || $g['horarios'];
+                    $datos = ['id' => (int)$g['id'], 'nombre' => $g['nombre'], 'grado' => $g['grado'], 'salon' => $g['salon']];
+                ?>
+                    <tr>
+                        <td><strong><?= e($g['nombre']) ?></strong></td>
+                        <td><?= e($g['grado'] ?: '—') ?></td>
+                        <td><?= e($g['salon'] ?: '—') ?></td>
+                        <td class="text-center"><?= (int)$g['alumnos'] ?></td>
+                        <td class="text-center"><?= (int)$g['materias'] ?></td>
+                        <td>
+                            <div class="actions">
+                                <a class="icon-btn" href="<?= e(base_url('admin/horario_alumno.php?grupo=' . (int)$g['id'])) ?>" title="Ver horario del grupo" aria-label="Ver horario del grupo <?= e($g['nombre']) ?>"><?= icon('calendar') ?></a>
+                                <a class="icon-btn" href="<?= e(base_url('admin/inscribir_alumnos.php?grupo_id=' . (int)$g['id'])) ?>" title="Inscripciones del grupo" aria-label="Inscripciones del grupo <?= e($g['nombre']) ?>"><?= icon('user-check') ?></a>
+                                <button type="button" class="icon-btn" title="Editar" aria-label="Editar grupo <?= e($g['nombre']) ?>" data-editar="<?= e(json_encode($datos, $jsonFlags)) ?>"><?= icon('edit') ?></button>
+                                <?php if ($bloqueado): ?>
+                                    <button type="button" class="icon-btn" disabled title="Tiene alumnos o materias asignadas" aria-label="No se puede eliminar"><?= icon('lock') ?></button>
+                                <?php else: ?>
+                                    <form method="post" class="inline-form" data-confirm="¿Eliminar el grupo <?= e($g['nombre']) ?>?">
+                                        <?= csrf_field() ?>
+                                        <input type="hidden" name="accion" value="eliminar">
+                                        <input type="hidden" name="id" value="<?= (int)$g['id'] ?>">
+                                        <button type="submit" class="icon-btn danger" title="Eliminar" aria-label="Eliminar grupo <?= e($g['nombre']) ?>"><?= icon('trash') ?></button>
+                                    </form>
+                                <?php endif; ?>
+                            </div>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
         </div>
-        <nav class="sidebar-nav">
-    <a href="index.php" class="nav-item">🏠 Inicio</a>
-    <a href="crear_usuario.php" class="nav-item">➕ Crear Usuario</a>
-    <a href="gestion_usuarios.php" class="nav-item">👥 Usuarios</a>
-    <a href="gestion_alumnos.php" class="nav-item">👨‍🎓 Alumnos</a>
-    <a href="gestion_maestros.php" class="nav-item">👨‍🏫 Maestros</a>
-    <a href="materias.php" class="nav-item">📚 Materias</a>
-    <a href="grupos.php" class="nav-item active">👥 Grupos</a>
-    <a href="asignar_materias.php" class="nav-item">📋 Asignar Materias</a>
-    <a href="inscribir_alumnos.php" class="nav-item">✏️ Inscribir Alumnos</a>
-    <a href="horario_alumno.php" class="nav-item">📅 Horario Alumnos</a>
-    <a href="reinscripciones.php" class="nav-item">💰 Reinscripciones</a>
-    <a href="reportes.php" class="nav-item">📄 Reportes</a>
-</nav>
-        <div class="sidebar-footer">
-            <div class="user-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="user-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div><p><?php echo $_SESSION['nombre']; ?></p><a href="../logout.php" style="color:#f44336;">Cerrar Sesión</a></div>
+    <?php endif; ?>
+</section>
+
+<?php foreach (['dlgNuevo' => ['crear', 'Nuevo grupo', 'Crear grupo'], 'dlgEditar' => ['editar', 'Editar grupo', 'Guardar cambios']] as $dlgId => [$acc, $titulo, $boton]): ?>
+<dialog class="modal" id="<?= $dlgId ?>">
+    <form method="post">
+        <?= csrf_field() ?>
+        <input type="hidden" name="accion" value="<?= $acc ?>">
+        <?php if ($acc === 'editar'): ?><input type="hidden" name="id" id="edit_id"><?php endif; ?>
+        <div class="modal-header"><h3><?= e($titulo) ?></h3><button type="button" class="icon-btn" data-close aria-label="Cerrar"><?= icon('x') ?></button></div>
+        <div class="modal-body">
+            <div class="form-grid">
+                <div class="field">
+                    <label for="<?= $acc ?>_nombre">Nombre del grupo</label>
+                    <input class="input" id="<?= $acc ?>_nombre" name="nombre" maxlength="20" placeholder="Ej. 6to A" required>
+                </div>
+                <div class="field">
+                    <label for="<?= $acc ?>_grado">Grado</label>
+                    <select class="select" id="<?= $acc ?>_grado" name="grado" required>
+                        <?php foreach (GRADOS as $gr): ?><option value="<?= e($gr) ?>"><?= e($gr) ?></option><?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="field full">
+                    <label for="<?= $acc ?>_salon">Salón base</label>
+                    <input class="input" id="<?= $acc ?>_salon" name="salon" maxlength="20" placeholder="Ej. A-101">
+                </div>
             </div>
         </div>
-    </aside>
-    <main class="main-content">
-        <div class="top-bar">
-            <h1>👥 Gestión de Grupos</h1>
-            <button class="btn-primary" onclick="mostrarFormulario()">➕ Nuevo Grupo</button>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-close>Cancelar</button>
+            <button type="submit" class="btn btn-primary"><?= icon('check') ?><?= e($boton) ?></button>
         </div>
-        
-        <div id="formGrupo" class="card" style="display:none;">
-            <h3 style="margin-bottom: 15px;">📝 Nuevo Grupo</h3>
-            <form method="POST">
-                <div class="form-group"><label>Nombre del Grupo:</label><input type="text" name="nombre" placeholder="Ej: 4to A" required></div>
-                <div class="form-group"><label>Grado:</label><input type="text" name="grado" placeholder="Ej: 4to Semestre"></div>
-                <div class="form-group"><label>Salón:</label><input type="text" name="salon" placeholder="Ej: A-101"></div>
-                <button type="submit" name="guardar" class="btn-primary">💾 Guardar</button>
-                <button type="button" class="btn-secondary" onclick="ocultarFormulario()">❌ Cancelar</button>
-            </form>
-        </div>
-        
-        <div class="card">
-            <h3 style="margin-bottom: 15px;">📋 Lista de Grupos</h3>
-            <div style="overflow-x: auto;">
-                <table>
-                    <thead><tr><th>ID</th><th>Nombre</th><th>Grado</th><th>Salón</th></thead>
-                    <tbody>
-                        <?php if(empty($grupos)): ?>
-                            <tr><td colspan="4" style="text-align:center;">No hay grupos registrados</td></tr>
-                        <?php else: ?>
-                            <?php foreach($grupos as $g): ?>
-                            <tr><td><?php echo $g['id']; ?></td><td><?php echo $g['nombre']; ?></td><td><?php echo $g['grado'] ?? '---'; ?></td><td><?php echo $g['salon'] ?? '---'; ?></td></tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </main>
-</div>
+    </form>
+</dialog>
+<?php endforeach; ?>
+
 <script>
-function mostrarFormulario() { document.getElementById('formGrupo').style.display = 'block'; }
-function ocultarFormulario() { document.getElementById('formGrupo').style.display = 'none'; }
+document.addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-editar]');
+    if (!btn) return;
+    var g = JSON.parse(btn.getAttribute('data-editar'));
+    document.getElementById('edit_id').value = g.id;
+    document.getElementById('editar_nombre').value = g.nombre;
+    document.getElementById('editar_grado').value = g.grado || '1er Semestre';
+    document.getElementById('editar_salon').value = g.salon || '';
+    document.getElementById('dlgEditar').showModal();
+});
 </script>
-</body>
-</html>
+<?php layout_end(); ?>

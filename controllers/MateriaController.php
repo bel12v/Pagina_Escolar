@@ -1,76 +1,99 @@
 <?php
 // controllers/MateriaController.php
+// Traduce las peticiones de api/materias.php a llamadas del modelo y responde en JSON.
+// Requiere includes/bootstrap.php cargado (usa json_response()).
+
+require_once __DIR__ . '/../models/materia.php';
 
 class MateriaController {
-    private $materiaModel;
+    private Materia $materiaModel;
 
-    public function __construct($db) {
-        require_once __DIR__ . '/../models/Materia.php';
+    public function __construct(PDO $db) {
         $this->materiaModel = new Materia($db);
     }
 
-    // Manejar peticiones GET
-    public function get($id = null) {
-        header("Content-Type: application/json; charset=UTF-8");
-        
+    // GET /api/materias.php[?id=N][&activas=1]
+    public function get(?int $id = null, bool $soloActivas = false): never {
         if ($id) {
             $materia = $this->materiaModel->obtenerPorId($id);
-            if ($materia) {
-                echo json_encode(["status" => "success", "data" => $materia]);
-            } else {
-                http_response_code(404);
-                echo json_encode(["status" => "error", "message" => "Materia no encontrada"]);
+            if (!$materia) {
+                json_response(['status' => 'error', 'message' => 'Materia no encontrada'], 404);
             }
-        } else {
-            $materias = $this->materiaModel->obtenerTodas();
-            echo json_encode(["status" => "success", "data" => $materias]);
+            json_response(['status' => 'success', 'data' => $materia]);
         }
+        json_response(['status' => 'success', 'data' => $this->materiaModel->obtenerTodas($soloActivas)]);
     }
 
-    // Manejar peticiones POST (Crear)
-    public function post($datos) {
-        header("Content-Type: application/json; charset=UTF-8");
-        
-        if (!isset($datos['nombre']) || !isset($datos['clave'])) {
-            http_response_code(400);
-            echo json_encode(["status" => "error", "message" => "Faltan datos obligatorios (nombre, clave)"]);
-            return;
+    // POST: crear
+    public function post(array $datos): never {
+        try {
+            $nuevoId = $this->materiaModel->crear($datos);
+        } catch (DomainException $e) {          // duplicado (clave o correo)
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 409);
+        } catch (InvalidArgumentException $e) {  // datos inválidos
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 422);
+        } catch (PDOException $e) {
+            $this->errorBd($e);
         }
-
-        // Valor por defecto para créditos si no viene en el JSON
-        $datos['creditos'] = isset($datos['creditos']) ? $datos['creditos'] : 5;
-
-        $nuevoId = $this->materiaModel->crear($datos);
-        
-        if ($nuevoId) {
-            http_response_code(201);
-            echo json_encode(["status" => "success", "message" => "Materia creada correctamente", "id" => $nuevoId]);
-        } else {
-            http_response_code(500);
-            echo json_encode(["status" => "error", "message" => "Error al crear la materia"]);
-        }
+        json_response(['status' => 'success', 'message' => 'Materia creada correctamente', 'id' => $nuevoId], 201);
     }
 
-        // Actualizar una materia
-    public function put($id, $datos) {
-        header("Content-Type: application/json; charset=UTF-8");
-        if ($this->materiaModel->actualizar($id, $datos)) {
-            echo json_encode(["status" => "success", "message" => "Materia actualizada"]);
-        } else {
-            http_response_code(500);
-            echo json_encode(["status" => "error", "message" => "Error al actualizar"]);
+    // PUT: actualizar datos y/o estado. Con solo {"estado":0|1} cambia el estado.
+    public function put(?int $id, array $datos): never {
+        if (!$id || !$this->materiaModel->obtenerPorId($id)) {
+            json_response(['status' => 'error', 'message' => 'Materia no encontrada'], 404);
         }
+        try {
+            $soloEstado = array_key_exists('estado', $datos) && !isset($datos['nombre']) && !isset($datos['clave']);
+            if (!$soloEstado) {
+                $this->materiaModel->actualizar($id, $datos);
+            }
+            if (array_key_exists('estado', $datos)) {
+                if (!in_array((string)$datos['estado'], ['0', '1'], true)) {
+                    throw new InvalidArgumentException('El estado debe ser 0 (inactiva) o 1 (activa).');
+                }
+                $this->materiaModel->cambiarEstado($id, (string)$datos['estado'] === '1');
+            }
+        } catch (DomainException $e) {          // duplicado (clave o correo)
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 409);
+        } catch (InvalidArgumentException $e) {  // datos inválidos
+            json_response(['status' => 'error', 'message' => $e->getMessage()], 422);
+        } catch (PDOException $e) {
+            $this->errorBd($e);
+        }
+        json_response(['status' => 'success', 'message' => 'Materia actualizada', 'data' => $this->materiaModel->obtenerPorId($id)]);
     }
 
-    // Eliminar una materia
-    public function delete($id) {
-        header("Content-Type: application/json; charset=UTF-8");
-        if ($this->materiaModel->eliminar($id)) {
-            echo json_encode(["status" => "success", "message" => "Materia eliminada"]);
-        } else {
-            http_response_code(500);
-            echo json_encode(["status" => "error", "message" => "Error al eliminar"]);
+    // DELETE: solo si la materia no tiene uso; si lo tiene, se sugiere desactivarla.
+    public function delete(?int $id): never {
+        if (!$id) {
+            json_response(['status' => 'error', 'message' => 'Materia no encontrada'], 404);
         }
+        try {
+            $usos = $this->materiaModel->usos($id);
+            $resultado = $this->materiaModel->eliminar($id);
+        } catch (PDOException $e) {
+            $this->errorBd($e);
+        }
+        if ($resultado === 'no_existe') {
+            json_response(['status' => 'error', 'message' => 'Materia no encontrada'], 404);
+        }
+        if ($resultado === 'en_uso') {
+            json_response([
+                'status'  => 'error',
+                'message' => 'No se puede eliminar: la materia tiene ' . Materia::describirUsos($usos) . '. Desactívala para que ya no se ofrezca.',
+                'en_uso'  => true,
+                'usos'    => $usos,
+            ], 409);
+        }
+        json_response(['status' => 'success', 'message' => 'Materia eliminada']);
+    }
+
+    private function errorBd(PDOException $e): never {
+        error_log('api/materias: ' . $e->getMessage());
+        if ($e->getCode() === '23000') {
+            json_response(['status' => 'error', 'message' => 'La operación entra en conflicto con datos existentes (clave duplicada o registros relacionados).'], 409);
+        }
+        json_response(['status' => 'error', 'message' => 'Error interno al procesar la materia.'], 500);
     }
 }
-?>

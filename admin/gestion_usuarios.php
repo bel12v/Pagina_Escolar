@@ -1,222 +1,248 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'admin') { header("Location: ../login.php"); exit(); }
-require_once '../config/db.php';
+require_once __DIR__ . '/_personas.php';
+$admin = require_role('admin');
 
-// Eliminar usuario
-if(isset($_GET['eliminar'])) {
-    $pdo->prepare("DELETE FROM usuarios WHERE id = ?")->execute([$_GET['eliminar']]);
-    header("Location: gestion_usuarios.php?msg=eliminado");
-    exit();
+$rolFiltro = $_GET['rol'] ?? '';
+if (!array_key_exists($rolFiltro, ROLES)) $rolFiltro = '';
+$volverA = 'admin/gestion_usuarios.php' . ($rolFiltro !== '' ? '?rol=' . $rolFiltro : '');
+
+// ---------- Acciones (POST + CSRF) ----------
+if (is_post()) {
+    csrf_verify();
+    $accion = input_str('accion');
+    $id = input_int('id', 0);
+
+    if ($accion === 'estado') {
+        [$ok, $msg] = personas_cambiar_estado($pdo, $id, $admin['id']);
+        flash($ok ? 'success' : 'error', $msg);
+    } elseif ($accion === 'eliminar') {
+        [$ok, $msg] = personas_eliminar($pdo, $id, $admin['id']);
+        flash($ok ? 'success' : 'error', $msg);
+    } elseif ($accion === 'actualizar') {
+        $u = personas_buscar($pdo, $id);
+        if (!$u) {
+            flash('error', 'El usuario no existe.');
+            redirect($volverA);
+        }
+        [$d, $errores] = personas_validar_basicos($_POST);
+        $rol = input_str('rol');
+        $estado = input_str('estado');
+        if (!array_key_exists($rol, ROLES)) $errores[] = 'Selecciona un rol válido.';
+        if (!in_array($estado, ['vigente', 'inactivo'], true)) $errores[] = 'Selecciona un estado válido.';
+        $password = personas_validar_password($_POST['password'] ?? '', $_POST['password_confirm'] ?? '', false, $errores);
+        if (!$errores && personas_email_existe($pdo, $d['email'], $id)) $errores[] = 'Ya existe otro usuario con el correo ' . $d['email'] . '.';
+        if (!$errores && ($error = personas_validar_cambio($pdo, $u, $rol, $estado, $admin['id']))) $errores[] = $error;
+
+        if ($errores) {
+            flash('error', 'No se guardaron los cambios de ' . $u['nombre'] . ' ' . $u['apellido'] . ': ' . implode(' ', $errores));
+            redirect($volverA);
+        }
+        try {
+            $pdo->beginTransaction();
+            $pdo->prepare('UPDATE usuarios SET nombre = ?, apellido = ?, email = ?, telefono = ?, fecha_nacimiento = ?, rol = ?, estado = ? WHERE id = ?')
+                ->execute([$d['nombre'], $d['apellido'], $d['email'], $d['telefono'], $d['fecha_nacimiento'], $rol, $estado, $id]);
+            if ($password !== null) {
+                $pdo->prepare('UPDATE usuarios SET password = ?, intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id = ?')
+                    ->execute([hash_password($password), $id]);
+            }
+            personas_sincronizar_rol($pdo, $id, $rol);
+            $pdo->commit();
+        } catch (PDOException $ex) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            if (!personas_es_duplicado($ex)) throw $ex;
+            flash('error', 'Ya existe otro usuario con ese correo electrónico.');
+            redirect($volverA);
+        }
+        if ($id === $admin['id']) {
+            $_SESSION['nombre'] = $d['nombre'];
+            $_SESSION['apellido'] = $d['apellido'];
+            $_SESSION['email'] = $d['email'];
+        }
+        $extra = $u['rol'] !== $rol ? ' Rol cambiado a ' . ROLES[$rol] . '.' : '';
+        $extra .= $password !== null ? ' Contraseña restablecida.' : '';
+        flash('success', 'Se actualizó a ' . $d['nombre'] . ' ' . $d['apellido'] . '.' . $extra);
+    } else {
+        flash('error', 'Acción no válida.');
+    }
+    redirect($volverA);
 }
 
-// Cambiar estado
-if(isset($_GET['toggle_estado'])) {
-    $id = $_GET['toggle_estado'];
-    $pdo->prepare("UPDATE usuarios SET estado = IF(estado = 'vigente', 'inactivo', 'vigente') WHERE id = ?")->execute([$id]);
-    header("Location: gestion_usuarios.php?msg=estado");
-    exit();
+// ---------- Datos ----------
+$sql = 'SELECT id, nombre, apellido, email, telefono, fecha_nacimiento, foto, rol, estado, fecha_registro FROM usuarios';
+$params = [];
+if ($rolFiltro !== '') {
+    $sql .= ' WHERE rol = ?';
+    $params[] = $rolFiltro;
 }
+$st = $pdo->prepare($sql . ' ORDER BY nombre, apellido');
+$st->execute($params);
+$usuarios = $st->fetchAll();
 
-$mensaje = '';
-if(isset($_GET['msg'])) {
-    if($_GET['msg'] == 'eliminado') $mensaje = '✅ Usuario eliminado correctamente';
-    if($_GET['msg'] == 'editado') $mensaje = '✅ Usuario actualizado correctamente';
-    if($_GET['msg'] == 'estado') $mensaje = '✅ Estado actualizado correctamente';
-    if($_GET['msg'] == 'foto') $mensaje = '✅ Foto actualizada correctamente';
-}
+$conteo = $pdo->query("SELECT rol, COUNT(*) total, SUM(estado = 'vigente') vigentes FROM usuarios GROUP BY rol")->fetchAll(PDO::FETCH_UNIQUE);
+$total = array_sum(array_column($conteo, 'total'));
+$rolBadge = ['admin' => 'brand', 'docente' => 'info', 'alumno' => 'neutral'];
+$jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE;
 
-$usuarios = $pdo->query("SELECT * FROM usuarios ORDER BY id DESC")->fetchAll();
+layout_start('Usuarios', 'usuarios', [
+    'subtitle' => 'Cuentas de acceso de administradores, docentes y alumnos',
+    'actions'  => '<a class="btn btn-primary" href="' . e(base_url('admin/crear_usuario.php' . ($rolFiltro ? '?rol=' . $rolFiltro : ''))) . '">' . icon('user-plus') . 'Nuevo usuario</a>',
+    'styles'   => ['css/personas.css'],
+]);
 ?>
-<!DOCTYPE html>
-<html lang="es">
-<head>
-    <meta charset="UTF-8">
-    <title>Gestionar Usuarios</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        .sidebar { width: 280px; background: white; border-right: 1px solid #e0e0e0; position: fixed; height: 100vh; }
-        .sidebar-header { padding: 24px; text-align: center; border-bottom: 1px solid #e0e0e0; }
-        .logo-img { height: 50px; width: auto; margin-bottom: 10px; }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.25rem; }
-        .sidebar-header p { color: #6c757d; font-size: 0.75rem; }
-        .sidebar-nav { padding: 16px 12px; }
-        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #404040; text-decoration: none; border-radius: 8px; }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer { padding: 16px; border-top: 1px solid #e0e0e0; position: absolute; bottom: 0; width: 100%; }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .main-content { margin-left: 280px; padding: 24px; }
-        .top-bar { display: flex; justify-content: space-between; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
-        .top-bar h1 { font-size: 1.5rem; }
-        .btn-primary { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; text-decoration: none; display: inline-block; }
-        .btn-primary:hover { background: #1e3a1e; }
-        .alert-success { background: #e8f5e9; color: #2e7d32; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; }
-        .search-box { margin-bottom: 20px; }
-        .search-box input { padding: 10px 16px; border: 1px solid #d4d4d4; border-radius: 8px; width: 300px; }
-        .table-container { background: white; border-radius: 12px; padding: 20px; overflow-x: auto; }
-        .data-table { width: 100%; border-collapse: collapse; }
-        .data-table th { text-align: left; padding: 12px; background: #f5f5f5; font-weight: 600; font-size: 12px; }
-        .data-table td { padding: 12px; border-bottom: 1px solid #e0e0e0; font-size: 14px; }
-        .data-table tr:hover { background: #fafafa; }
-        .table-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .badge-role { display: inline-block; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-        .badge-role.admin { background: #e3f2fd; color: #1976d2; }
-        .badge-role.docente { background: #e8f5e9; color: #2e7d32; }
-        .badge-role.alumno { background: #f3e5f5; color: #7b1fa2; }
-        .badge-status { display: inline-block; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-        .badge-status.vigente { background: #e8f5e9; color: #2e7d32; }
-        .badge-status.inactivo { background: #ffebee; color: #c62828; }
-        .actions-cell { display: flex; gap: 8px; flex-wrap: wrap; }
-        .btn-action { padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500; transition: all 0.2s; }
-        .btn-view { background: #e3f2fd; color: #1976d2; }
-        .btn-edit { background: #fff3e0; color: #f57c00; }
-        .btn-delete { background: #ffebee; color: #c62828; }
-        .btn-toggle { background: #e8f5e9; color: #2e7d32; }
-        .btn-photo { background: #e0f7fa; color: #00838f; }
-        .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); }
-        .modal-content { background: white; margin: 5% auto; max-width: 500px; border-radius: 12px; animation: modalSlide 0.3s ease; }
-        @keyframes modalSlide { from { transform: translateY(-50px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
-        .modal-header { padding: 20px 24px; border-bottom: 1px solid #e0e0e0; display: flex; justify-content: space-between; align-items: center; }
-        .modal-header h2 { font-size: 1.125rem; }
-        .close { font-size: 24px; cursor: pointer; color: #737373; }
-        #modalVerBody, #modalEditarBody, #modalFotoBody { padding: 24px; }
-        .user-detail { display: flex; gap: 20px; flex-wrap: wrap; }
-        .detail-photo { width: 100px; height: 100px; border-radius: 50%; object-fit: cover; }
-        .form-group { margin-bottom: 16px; }
-        .form-group label { display: block; margin-bottom: 6px; font-weight: 500; }
-        .form-group input, .form-group select { width: 100%; padding: 10px; border: 1px solid #d4d4d4; border-radius: 8px; }
-        .form-buttons { display: flex; gap: 12px; margin-top: 20px; }
-        .btn-save { background: #2c5f2d; color: white; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; }
-        .btn-cancel { background: #f5f5f5; color: #404040; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; }
-        .current-photo { text-align: center; margin-bottom: 20px; }
-        .current-photo img { width: 150px; height: 150px; border-radius: 50%; object-fit: cover; border: 3px solid #2c5f2d; }
-        @media (max-width: 768px) { .sidebar { width: 80px; } .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; } .logo-img { display: none; } .main-content { margin-left: 80px; } }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <aside class="sidebar">
-        <div class="sidebar-header">
-            <img src="../assets/images/logo.jpeg" alt="COBACH BC" class="logo-img" onerror="this.src='https://placehold.co/50x50/2c5f2d/white?text=COBACH'">
-            <p>Administrador</p>
-        </div>
-        <nav class="sidebar-nav">
-    <a href="index.php" class="nav-item">🏠 Inicio</a>
-    <a href="crear_usuario.php" class="nav-item">➕ Crear Usuario</a>
-    <a href="gestion_usuarios.php" class="nav-item active">👥 Usuarios</a>
-    <a href="gestion_alumnos.php" class="nav-item">👨‍🎓 Alumnos</a>
-    <a href="gestion_maestros.php" class="nav-item">👨‍🏫 Maestros</a>
-    <a href="materias.php" class="nav-item">📚 Materias</a>
-    <a href="grupos.php" class="nav-item">👥 Grupos</a>
-    <a href="asignar_materias.php" class="nav-item">📋 Asignar Materias</a>
-    <a href="inscribir_alumnos.php" class="nav-item">✏️ Inscribir Alumnos</a>
-    <a href="horario_alumno.php" class="nav-item">📅 Horario Alumnos</a>
-    <a href="reinscripciones.php" class="nav-item">💰 Reinscripciones</a>
-    <a href="reportes.php" class="nav-item">📄 Reportes</a>
-</nav>
-        <div class="sidebar-footer">
-            <div class="user-info">
-                <img src="../assets/uploads/<?php echo $_SESSION['foto'] ?? 'default.jpg'; ?>" class="user-avatar" onerror="this.src='../assets/uploads/default.jpg'">
-                <div><p><?php echo $_SESSION['nombre']; ?></p><a href="../logout.php" style="color:#f44336;">Cerrar Sesión</a></div>
-            </div>
-        </div>
-    </aside>
-    <main class="main-content">
-        <div class="top-bar"><h1>👥 Gestión de Usuarios</h1><a href="crear_usuario.php" class="btn-primary">➕ Nuevo Usuario</a></div>
-        <?php if($mensaje): ?><div class="alert-success"><?php echo $mensaje; ?></div><?php endif; ?>
-        <div class="search-box"><input type="text" id="buscar" placeholder="🔍 Buscar por nombre o email..." onkeyup="filtrarTabla()"></div>
-        <div class="table-container">
-            <table class="data-table" id="tablaUsuarios">
-                <thead><tr><th>ID</th><th>Foto</th><th>Nombre</th><th>Email</th><th>Rol</th><th>Estado</th><th>Acciones</th></tr></thead>
-                <tbody>
-                    <?php foreach($usuarios as $u): ?>
-                    <tr>
-                        <td><?php echo $u['id']; ?></td>
-                        <td><img src="../assets/uploads/<?php echo $u['foto'] ?? 'default.jpg'; ?>" class="table-avatar" onerror="this.src='../assets/uploads/default.jpg'"></td>
-                        <td><?php echo htmlspecialchars($u['nombre'] . ' ' . ($u['apellido'] ?? '')); ?></td>
-                        <td><?php echo htmlspecialchars($u['email']); ?></td>
-                        <td><span class="badge-role <?php echo $u['rol']; ?>"><?php echo $u['rol']; ?></span></td>
-                        <td><span class="badge-status <?php echo $u['estado']; ?>"><?php echo $u['estado']; ?></span></td>
-                        <td class="actions-cell">
-                            <button class="btn-action btn-view" onclick="verUsuario(<?php echo $u['id']; ?>)">👁️ Ver</button>
-                            <button class="btn-action btn-edit" onclick="editarUsuario(<?php echo $u['id']; ?>)">✏️ Editar</button>
-                            <button class="btn-action btn-photo" onclick="cambiarFoto(<?php echo $u['id']; ?>)">📷 Foto</button>
-                            <?php if($u['id'] != $_SESSION['user_id']): ?>
-                                <button class="btn-action btn-delete" onclick="eliminarUsuario(<?php echo $u['id']; ?>, '<?php echo addslashes($u['nombre']); ?>')">🗑️ Eliminar</button>
-                            <?php endif; ?>
-                            <button class="btn-action btn-toggle" onclick="toggleEstado(<?php echo $u['id']; ?>)"><?php echo $u['estado'] == 'vigente' ? '🔴 Desactivar' : '🟢 Activar'; ?></button>
-                        </td>
-                    </tr>
-                    <?php endforeach; ?>
-                </tbody>
-            </table>
-        </div>
-    </main>
+<div class="stats">
+    <div class="stat"><div class="stat-icon"><?= icon('users') ?></div><div><div class="stat-value"><?= (int)$total ?></div><div class="stat-label">Usuarios registrados</div></div></div>
+    <div class="stat"><div class="stat-icon"><?= icon('lock') ?></div><div><div class="stat-value"><?= (int)($conteo['admin']['vigentes'] ?? 0) ?></div><div class="stat-label">Administradores vigentes</div></div></div>
+    <div class="stat"><div class="stat-icon info"><?= icon('teacher') ?></div><div><div class="stat-value"><?= (int)($conteo['docente']['vigentes'] ?? 0) ?></div><div class="stat-label">Docentes vigentes</div></div></div>
+    <div class="stat"><div class="stat-icon warning"><?= icon('student') ?></div><div><div class="stat-value"><?= (int)($conteo['alumno']['vigentes'] ?? 0) ?></div><div class="stat-label">Alumnos vigentes</div></div></div>
 </div>
 
-<!-- Modales -->
-<div id="modalVer" class="modal"><div class="modal-content"><div class="modal-header"><h2>👤 Detalles del Usuario</h2><span class="close" onclick="cerrarModal('modalVer')">&times;</span></div><div id="modalVerBody"></div></div></div>
-<div id="modalEditar" class="modal"><div class="modal-content"><div class="modal-header"><h2>✏️ Editar Usuario</h2><span class="close" onclick="cerrarModal('modalEditar')">&times;</span></div><div id="modalEditarBody"></div></div></div>
-<div id="modalFoto" class="modal"><div class="modal-content"><div class="modal-header"><h2>📷 Cambiar Foto de Perfil</h2><span class="close" onclick="cerrarModal('modalFoto')">&times;</span></div><div id="modalFotoBody"></div></div></div>
+<section class="card">
+    <div class="card-header">
+        <nav class="tabs personas-tabs" aria-label="Filtrar por rol">
+            <a class="tab<?= $rolFiltro === '' ? ' active' : '' ?>" href="<?= e(base_url('admin/gestion_usuarios.php')) ?>">Todos</a>
+            <?php foreach (ROLES as $clave => $texto): ?>
+                <a class="tab<?= $rolFiltro === $clave ? ' active' : '' ?>" href="<?= e(base_url('admin/gestion_usuarios.php?rol=' . $clave)) ?>"><?= e($texto) ?> (<?= (int)($conteo[$clave]['total'] ?? 0) ?>)</a>
+            <?php endforeach; ?>
+        </nav>
+        <div class="toolbar">
+            <label class="input-icon"><?= icon('search') ?><input class="input" type="search" placeholder="Buscar por nombre o correo" data-filter="#tabla-usuarios" aria-label="Buscar usuarios"></label>
+        </div>
+    </div>
+    <?php if (!$usuarios): ?>
+        <div class="empty"><?= icon('users') ?><h3>Sin usuarios</h3><p>No hay usuarios con este filtro.</p></div>
+    <?php else: ?>
+    <div class="table-wrap">
+        <table class="table" id="tabla-usuarios">
+            <thead><tr><th>Usuario</th><th>Rol</th><th>Teléfono</th><th>Estado</th><th>Registro</th><th class="text-right">Acciones</th></tr></thead>
+            <tbody>
+            <?php foreach ($usuarios as $u):
+                $soyYo = (int)$u['id'] === $admin['id'];
+                $nombre = $u['nombre'] . ' ' . $u['apellido'];
+                $datos = [
+                    'id' => (int)$u['id'], 'nombre' => $u['nombre'], 'apellido' => $u['apellido'], 'email' => $u['email'],
+                    'telefono' => (string)$u['telefono'], 'fecha_nacimiento' => (string)$u['fecha_nacimiento'],
+                    'rol' => $u['rol'], 'estado' => $u['estado'], 'yo' => $soyYo, 'foto' => avatar_url($u['foto']),
+                ];
+            ?>
+                <tr>
+                    <td>
+                        <div class="person">
+                            <img class="avatar avatar-sm" src="<?= e(avatar_url($u['foto'])) ?>" alt="">
+                            <div><strong><?= e($nombre) ?><?= $soyYo ? ' ' . badge('Tú', 'brand') : '' ?></strong><span><?= e($u['email']) ?></span></div>
+                        </div>
+                    </td>
+                    <td><?= badge(ROLES[$u['rol']] ?? $u['rol'], $rolBadge[$u['rol']] ?? 'neutral') ?></td>
+                    <td class="nowrap"><?= e($u['telefono'] ?: '—') ?></td>
+                    <td><?= $u['estado'] === 'vigente' ? badge('Vigente', 'success') : badge('Inactivo', 'danger') ?></td>
+                    <td class="nowrap"><?= e(fecha($u['fecha_registro'])) ?></td>
+                    <td>
+                        <div class="actions">
+                            <?php if ($u['rol'] === 'alumno'): ?>
+                                <a class="icon-btn" href="<?= e(base_url('admin/editar_alumno.php?id=' . (int)$u['id'])) ?>" title="Ficha del alumno" aria-label="Ficha del alumno"><?= icon('student') ?></a>
+                            <?php elseif ($u['rol'] === 'docente'): ?>
+                                <a class="icon-btn" href="<?= e(base_url('admin/editar_maestro.php?id=' . (int)$u['id'])) ?>" title="Ficha del docente" aria-label="Ficha del docente"><?= icon('teacher') ?></a>
+                            <?php endif; ?>
+                            <button type="button" class="icon-btn" data-editar="<?= e(json_encode($datos, $jsonFlags)) ?>" title="Editar" aria-label="Editar a <?= e($nombre) ?>"><?= icon('edit') ?></button>
+                            <button type="button" class="icon-btn" data-foto="<?= e(json_encode($datos, $jsonFlags)) ?>" title="Cambiar foto" aria-label="Cambiar foto de <?= e($nombre) ?>"><?= icon('camera') ?></button>
+                            <?php if (!$soyYo): ?>
+                                <form method="post" data-confirm="<?= e(($u['estado'] === 'vigente' ? '¿Desactivar la cuenta de ' : '¿Activar la cuenta de ') . $nombre . '?') ?>">
+                                    <?= csrf_field() ?><input type="hidden" name="accion" value="estado"><input type="hidden" name="id" value="<?= (int)$u['id'] ?>">
+                                    <button type="submit" class="icon-btn" title="<?= $u['estado'] === 'vigente' ? 'Desactivar' : 'Activar' ?>" aria-label="<?= $u['estado'] === 'vigente' ? 'Desactivar' : 'Activar' ?>"><?= icon($u['estado'] === 'vigente' ? 'power' : 'check-circle') ?></button>
+                                </form>
+                                <form method="post" data-confirm="<?= e('¿Eliminar definitivamente a ' . $nombre . '?' . ($u['rol'] === 'alumno' ? ' Se borrarán también sus calificaciones, inscripciones y reinscripciones.' : '') . ' Esta acción no se puede deshacer.') ?>">
+                                    <?= csrf_field() ?><input type="hidden" name="accion" value="eliminar"><input type="hidden" name="id" value="<?= (int)$u['id'] ?>">
+                                    <button type="submit" class="icon-btn danger" title="Eliminar" aria-label="Eliminar a <?= e($nombre) ?>"><?= icon('trash') ?></button>
+                                </form>
+                            <?php endif; ?>
+                        </div>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+    <?php endif; ?>
+</section>
+
+<dialog class="modal" id="dlg-editar" aria-labelledby="dlg-editar-titulo">
+    <form method="post" autocomplete="off">
+        <?= csrf_field() ?>
+        <input type="hidden" name="accion" value="actualizar">
+        <input type="hidden" name="id">
+        <div class="modal-header"><h2 id="dlg-editar-titulo">Editar usuario</h2><button type="button" class="icon-btn" data-close aria-label="Cerrar"><?= icon('x') ?></button></div>
+        <div class="modal-body">
+            <div class="form-grid">
+                <div class="field"><label for="e-nombre">Nombre *</label><input class="input" id="e-nombre" name="nombre" maxlength="100" required></div>
+                <div class="field"><label for="e-apellido">Apellido *</label><input class="input" id="e-apellido" name="apellido" maxlength="100" required></div>
+                <div class="field full"><label for="e-email">Correo electrónico *</label><input class="input" type="email" id="e-email" name="email" maxlength="100" required></div>
+                <div class="field"><label for="e-telefono">Teléfono</label><input class="input" type="tel" id="e-telefono" name="telefono" maxlength="20"></div>
+                <div class="field"><label for="e-fecha">Fecha de nacimiento</label><input class="input" type="date" id="e-fecha" name="fecha_nacimiento" max="<?= e(date('Y-m-d')) ?>"></div>
+                <div class="field"><label for="e-rol">Rol</label><select class="select" id="e-rol" name="rol"><?= personas_options(ROLES, null) ?></select></div>
+                <div class="field"><label for="e-estado">Estado</label><select class="select" id="e-estado" name="estado"><option value="vigente">Vigente</option><option value="inactivo">Inactivo</option></select></div>
+                <p class="hint full small muted" id="e-aviso-yo" hidden>No puedes cambiar tu propio rol ni desactivar tu cuenta.</p>
+                <p class="hint full small muted">Si cambias el rol a Alumno o Docente se crea su ficha automáticamente (matrícula o especialidad); complétala después en su página.</p>
+                <?= personas_campos_password() ?>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+            <button type="submit" class="btn btn-primary"><?= icon('check') ?>Guardar cambios</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="modal" id="dlg-foto" aria-labelledby="dlg-foto-titulo">
+    <form method="post" action="<?= e(base_url('admin/subir_foto.php')) ?>" enctype="multipart/form-data">
+        <?= csrf_field() ?>
+        <input type="hidden" name="id">
+        <input type="hidden" name="volver" value="usuarios">
+        <div class="modal-header"><h2 id="dlg-foto-titulo">Cambiar foto</h2><button type="button" class="icon-btn" data-close aria-label="Cerrar"><?= icon('x') ?></button></div>
+        <div class="modal-body">
+            <div class="personas-perfil mb">
+                <img class="avatar avatar-lg" id="f-img" src="<?= e(avatar_url(null)) ?>" alt="Foto actual">
+                <div><strong id="f-nombre"></strong><p class="small muted">Foto actual</p></div>
+            </div>
+            <div class="field">
+                <label for="f-archivo">Nueva foto</label>
+                <input class="input" type="file" id="f-archivo" name="foto" accept="image/jpeg,image/png,image/webp" required>
+                <span class="hint">JPG, PNG o WebP de hasta 2 MB.</span>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+            <button type="submit" class="btn btn-primary"><?= icon('upload') ?>Subir foto</button>
+        </div>
+    </form>
+</dialog>
 
 <script>
-function filtrarTabla() {
-    let input = document.getElementById('buscar');
-    let filter = input.value.toLowerCase();
-    let rows = document.getElementById('tablaUsuarios').getElementsByTagName('tr');
-    for(let i = 1; i < rows.length; i++) {
-        let nombre = rows[i].getElementsByTagName('td')[2];
-        let email = rows[i].getElementsByTagName('td')[3];
-        let text = (nombre ? nombre.textContent.toLowerCase() : '') + (email ? email.textContent.toLowerCase() : '');
-        rows[i].style.display = text.indexOf(filter) > -1 ? '' : 'none';
+document.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('[data-editar], [data-foto]');
+    if (!btn) return;
+    var editar = btn.hasAttribute('data-editar');
+    var u = JSON.parse(btn.getAttribute(editar ? 'data-editar' : 'data-foto'));
+    var dlg = document.getElementById(editar ? 'dlg-editar' : 'dlg-foto');
+    var f = dlg.querySelector('form');
+    f.reset();
+    f.querySelectorAll('input[data-fijo]').forEach(function (h) { h.remove(); });
+    f.elements.id.value = u.id;
+    if (editar) {
+        ['nombre', 'apellido', 'email', 'telefono', 'fecha_nacimiento', 'rol', 'estado'].forEach(function (k) { f.elements[k].value = u[k] || ''; });
+        f.elements.rol.disabled = f.elements.estado.disabled = !!u.yo;
+        document.getElementById('e-aviso-yo').hidden = !u.yo;
+        if (u.yo) {
+            // Los campos deshabilitados no se envían: se mandan ocultos con el valor actual
+            ['rol', 'estado'].forEach(function (k) {
+                var h = document.createElement('input');
+                h.type = 'hidden'; h.name = k; h.value = u[k]; h.setAttribute('data-fijo', k); f.appendChild(h);
+            });
+        }
+        document.getElementById('dlg-editar-titulo').textContent = 'Editar a ' + u.nombre + ' ' + u.apellido;
+    } else {
+        document.getElementById('f-img').src = u.foto;
+        document.getElementById('f-nombre').textContent = u.nombre + ' ' + u.apellido;
     }
-}
-
-function verUsuario(id) {
-    fetch(`api_usuario.php?id=${id}`).then(r=>r.json()).then(data=>{
-        document.getElementById('modalVerBody').innerHTML = `<div class="user-detail"><img src="../assets/uploads/${data.foto||'default.jpg'}" class="detail-photo"><div><p><strong>ID:</strong> ${data.id}</p><p><strong>Nombre:</strong> ${data.nombre} ${data.apellido||''}</p><p><strong>Email:</strong> ${data.email}</p><p><strong>Teléfono:</strong> ${data.telefono||'No registrado'}</p><p><strong>Rol:</strong> ${data.rol}</p><p><strong>Estado:</strong> ${data.estado}</p><p><strong>Registro:</strong> ${data.fecha_registro}</p></div></div>`;
-        document.getElementById('modalVer').style.display = 'block';
-    });
-}
-
-function editarUsuario(id) {
-    fetch(`api_usuario.php?id=${id}`).then(r=>r.json()).then(data=>{
-        document.getElementById('modalEditarBody').innerHTML = `
-            <form method="POST" action="actualizar_usuario.php">
-                <input type="hidden" name="id" value="${data.id}">
-                <div class="form-group"><label>Nombre:</label><input type="text" name="nombre" value="${data.nombre.replace(/['"]/g, '&#39;')}" required></div>
-                <div class="form-group"><label>Apellido:</label><input type="text" name="apellido" value="${(data.apellido||'').replace(/['"]/g, '&#39;')}"></div>
-                <div class="form-group"><label>Email:</label><input type="email" name="email" value="${data.email}" required></div>
-                <div class="form-group"><label>Teléfono:</label><input type="text" name="telefono" value="${data.telefono||''}"></div>
-                <div class="form-group"><label>Rol:</label><select name="rol"><option value="admin" ${data.rol=='admin'?'selected':''}>Admin</option><option value="docente" ${data.rol=='docente'?'selected':''}>Docente</option><option value="alumno" ${data.rol=='alumno'?'selected':''}>Alumno</option></select></div>
-                <div class="form-group"><label>Estado:</label><select name="estado"><option value="vigente" ${data.estado=='vigente'?'selected':''}>Vigente</option><option value="inactivo" ${data.estado=='inactivo'?'selected':''}>Inactivo</option></select></div>
-                <div class="form-buttons"><button type="submit" class="btn-save">💾 Guardar</button><button type="button" class="btn-cancel" onclick="cerrarModal('modalEditar')">Cancelar</button></div>
-            </form>`;
-        document.getElementById('modalEditar').style.display = 'block';
-    });
-}
-
-function cambiarFoto(id) {
-    fetch(`api_usuario.php?id=${id}`).then(r=>r.json()).then(data=>{
-        document.getElementById('modalFotoBody').innerHTML = `
-            <div class="current-photo"><img src="../assets/uploads/${data.foto||'default.jpg'}" onerror="this.src='../assets/uploads/default.jpg'"><p>Foto actual</p></div>
-            <form method="POST" action="subir_foto.php" enctype="multipart/form-data">
-                <input type="hidden" name="id" value="${data.id}">
-                <div class="form-group"><label>Seleccionar nueva foto:</label><input type="file" name="foto" accept="image/jpeg,image/png,image/jpg" required></div>
-                <div class="form-buttons"><button type="submit" class="btn-save">📷 Subir Foto</button><button type="button" class="btn-cancel" onclick="cerrarModal('modalFoto')">Cancelar</button></div>
-            </form>`;
-        document.getElementById('modalFoto').style.display = 'block';
-    });
-}
-
-function eliminarUsuario(id, nombre) { if(confirm(`¿Eliminar a "${nombre}"?`)) window.location.href=`?eliminar=${id}`; }
-function toggleEstado(id) { if(confirm('¿Cambiar estado?')) window.location.href=`?toggle_estado=${id}`; }
-function cerrarModal(modalId) { document.getElementById(modalId).style.display = 'none'; }
-window.onclick = function(e) { if(e.target.classList.contains('modal')) e.target.style.display = 'none'; }
+    dlg.showModal();
+});
 </script>
-</body>
-</html>
+<?php layout_end(); ?>

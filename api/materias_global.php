@@ -4,6 +4,7 @@
 // Correspondencia: materias.clave (MySQL) = clave_materia (MongoDB).
 
 header("Content-Type: application/json; charset=UTF-8");
+header("X-Content-Type-Options: nosniff");
 
 require_once __DIR__ . '/../db.php';                 // conexión MySQL ($conn)
 require_once __DIR__ . '/../models/materia.php';     // modelo existente (Fuente A)
@@ -13,15 +14,24 @@ $estado = 'completo';
 $fuentesFallidas = [];
 
 // Fuente A: MySQL, con el modelo que ya usa la API.
-$materias = (new Materia($conn))->obtenerTodas();
+try {
+    $materias = (new Materia($conn))->obtenerTodas();
+} catch (Throwable $e) {
+    error_log('materias_global (MySQL): ' . $e->getMessage());
+    http_response_code(503);
+    echo json_encode(['estado' => 'error', 'fuentes_fallidas' => [['fuente' => 'mysql', 'error' => 'MySQL no está disponible']], 'data' => []], JSON_UNESCAPED_UNICODE);
+    exit;
+}
 
 // Fuente B: MongoDB. Si no responde, el resultado queda "parcial".
 try {
     $oferta = (new OfertaMongo())->obtenerTodas();
-} catch (Exception $e) {
+} catch (Throwable $e) { // Throwable: también cubre la falta de la extensión mongodb (XAMPP)
     $oferta = null;   // null = no se sabe (nunca 0)
     $estado = 'parcial';
-    $fuentesFallidas[] = ['fuente' => 'mongodb', 'error' => $e->getMessage()];
+    // El detalle técnico va al log del servidor; al cliente solo un mensaje genérico.
+    error_log('materias_global (MongoDB): ' . $e->getMessage());
+    $fuentesFallidas[] = ['fuente' => 'mongodb', 'error' => 'MongoDB no está disponible'];
 }
 
 $resultado = [];
@@ -57,4 +67,3 @@ echo json_encode([
     'fuentes_fallidas' => $fuentesFallidas,
     'data'             => $resultado,
 ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-?>

@@ -1,44 +1,38 @@
 <?php
 // api/usuarios.php
+// Solo administrador. Las escrituras requieren el token CSRF (cabecera X-CSRF-Token).
+//   GET  api/usuarios.php[?id=N]
+//   POST api/usuarios.php   {"nombre","apellido","email","password","rol","estado"?,"telefono"?}
 
-// Permitir CORS si lo necesitas para conectar un frontend separado
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST");
-header("Content-Type: application/json; charset=UTF-8");
-
-// Incluir la conexión a la base de datos (ajusta la ruta si es necesario)
-require_once __DIR__ . '/../db.php';
-// Incluir el controlador
+require_once __DIR__ . '/../includes/bootstrap.php';
 require_once __DIR__ . '/../controllers/UsuarioController.php';
 
-// Tu archivo db.php debe tener una variable $conn o similar. 
-// Si usa POO (new Database()), ajústalo aquí.
-global $conn; 
+header('X-Content-Type-Options: nosniff');
 
-$controller = new UsuarioController($conn);
+require_role('admin', true);
 
-// Detectar el método HTTP
-$method = $_SERVER['REQUEST_METHOD'];
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
-switch ($method) {
-    case 'GET':
-        // Ejemplo: api/usuarios.php?id=1
-        $id = isset($_GET['id']) ? intval($_GET['id']) : null;
-        $controller->get($id);
-        break;
+try {
+    $controller = new UsuarioController($pdo);
 
-    case 'POST':
-        // Leer el JSON enviado en el body
-        $input = json_decode(file_get_contents("php://input"), true);
-        // Si no es JSON, intentar con formularios normales ($_POST)
-        if (!$input) $input = $_POST; 
-        
+    if ($method === 'GET') {
+        $controller->get(input_int('id', null, $_GET));
+    }
+    if ($method === 'POST') {
+        csrf_verify(true);
+        $raw = file_get_contents('php://input');
+        $input = $raw !== '' ? json_decode($raw, true) : null;
+        if (!is_array($input)) {
+            $input = $_POST;
+            unset($input['csrf']);
+        }
         $controller->post($input);
-        break;
+    }
 
-    default:
-        http_response_code(405);
-        echo json_encode(["status" => "error", "message" => "Método no permitido"]);
-        break;
+    header('Allow: GET, POST');
+    json_response(['status' => 'error', 'message' => 'Método no permitido'], 405);
+} catch (Throwable $e) {
+    error_log('api/usuarios.php: ' . $e->getMessage());
+    json_response(['status' => 'error', 'message' => 'Error interno del servidor.'], 500);
 }
-?>

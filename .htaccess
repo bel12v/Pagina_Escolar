@@ -1,0 +1,31 @@
+# Seguridad básica para Apache (XAMPP).
+
+# No listar el contenido de carpetas (p. ej. assets/uploads/)
+Options -Indexes
+
+DirectoryIndex index.php
+
+# Carpetas internas que nunca deben servirse por web
+RedirectMatch 404 /\.git
+RedirectMatch 404 /(bd|docs|includes|config|controllers|models|libraries|fuentes|Coneccion|test3)(/|$)
+
+# Archivos de configuración, respaldos, scripts y documentación
+<FilesMatch "\.(sql|md|ini|cnf|bat|ps1|sh|log|bak|dist|lock|json)$">
+    Require all denied
+</FilesMatch>
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+
+# En las fotos subidas no se ejecuta PHP
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^assets/uploads/.*\.(php|phtml|phar)$ - [F,NC]
+</IfModule>
+
+# Cabeceras de seguridad
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>

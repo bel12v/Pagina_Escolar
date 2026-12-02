@@ -1,100 +1,156 @@
 <?php
-session_start();
-if($_SESSION['rol'] != 'admin') { header("Location: ../login.php"); exit(); }
-require_once '../config/db.php';
+require_once __DIR__ . '/../includes/layout.php';
+require_role('admin');
 
-$alumno_id = $_GET['id'] ?? 0;
+$alumnoId = input_int('id', null, $_GET);
+$grupoId  = $alumnoId ? null : input_int('grupo', null, $_GET);
+
+$alumnos = $pdo->query("
+    SELECT u.id, u.nombre, u.apellido, a.matricula, g.nombre AS grupo
+    FROM usuarios u JOIN alumnos a ON a.id = u.id LEFT JOIN grupos g ON g.id = a.grupo_id
+    WHERE u.rol = 'alumno' AND u.estado = 'vigente'
+    ORDER BY u.apellido, u.nombre
+")->fetchAll();
+$grupos = $pdo->query('SELECT id, nombre, grado, salon FROM grupos ORDER BY nombre')->fetchAll();
+
+$orden = "ORDER BY FIELD(gm.dia, 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes'), gm.hora_inicio, m.nombre";
+$titulo = null;
+$sub = '';
 $horario = [];
+$sinHorario = [];
 
-if($alumno_id) {
-    $stmt = $pdo->prepare("
-        SELECT m.nombre as materia, gm.dia, gm.hora_inicio, gm.hora_fin, gm.salon,
-               CONCAT(u.nombre, ' ', u.apellido) as maestro
-        FROM alumno_materias am
-        JOIN grupo_materias gm ON am.materia_id = gm.materia_id AND am.grupo_id = gm.grupo_id
-        JOIN materias m ON gm.materia_id = m.id
-        JOIN usuarios u ON gm.maestro_id = u.id
-        WHERE am.alumno_id = ?
-        ORDER BY FIELD(gm.dia, 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes'), gm.hora_inicio
-    ");
-    $stmt->execute([$alumno_id]);
-    $horario = $stmt->fetchAll();
+if ($alumnoId) {
+    $st = $pdo->prepare("
+        SELECT u.nombre, u.apellido, a.matricula, g.nombre AS grupo, g.grado
+        FROM usuarios u JOIN alumnos a ON a.id = u.id LEFT JOIN grupos g ON g.id = a.grupo_id
+        WHERE u.id = ? AND u.rol = 'alumno'");
+    $st->execute([$alumnoId]);
+    if ($al = $st->fetch()) {
+        $titulo = $al['nombre'] . ' ' . $al['apellido'];
+        $sub = 'Matrícula ' . $al['matricula'] . ' · Grupo ' . ($al['grupo'] ?? 'sin asignar') . ($al['grado'] ? ' · ' . $al['grado'] : '');
+        // Una fila por sesión (grupo_materias tiene una fila por día); DISTINCT evita repetidos.
+        $st = $pdo->prepare("
+            SELECT DISTINCT gm.dia, gm.hora_inicio, gm.hora_fin, m.nombre AS materia, m.clave, gm.salon, g.nombre AS grupo,
+                   CONCAT(u.nombre, ' ', u.apellido) AS maestro
+            FROM alumno_materias am
+            JOIN grupo_materias gm ON gm.materia_id = am.materia_id AND gm.grupo_id = am.grupo_id
+            JOIN materias m ON m.id = gm.materia_id
+            JOIN grupos g ON g.id = gm.grupo_id
+            JOIN usuarios u ON u.id = gm.maestro_id
+            WHERE am.alumno_id = ?
+            $orden");
+        $st->execute([$alumnoId]);
+        $horario = $st->fetchAll();
+
+        $st = $pdo->prepare("
+            SELECT m.nombre, g.nombre AS grupo
+            FROM alumno_materias am
+            JOIN materias m ON m.id = am.materia_id
+            JOIN grupos g ON g.id = am.grupo_id
+            WHERE am.alumno_id = ?
+              AND NOT EXISTS (SELECT 1 FROM grupo_materias gm WHERE gm.materia_id = am.materia_id AND gm.grupo_id = am.grupo_id)
+            ORDER BY m.nombre");
+        $st->execute([$alumnoId]);
+        $sinHorario = $st->fetchAll();
+    } else {
+        flash('error', 'El alumno no existe.');
+        redirect('admin/horario_alumno.php');
+    }
+} elseif ($grupoId) {
+    $grp = null;
+    foreach ($grupos as $g) if ((int)$g['id'] === $grupoId) $grp = $g;
+    if (!$grp) {
+        flash('error', 'El grupo no existe.');
+        redirect('admin/horario_alumno.php');
+    }
+    $titulo = 'Grupo ' . $grp['nombre'];
+    $sub = ($grp['grado'] ?? '') . ($grp['salon'] ? ' · Salón base ' . $grp['salon'] : '');
+    $st = $pdo->prepare("
+        SELECT DISTINCT gm.dia, gm.hora_inicio, gm.hora_fin, m.nombre AS materia, m.clave, gm.salon,
+               CONCAT(u.nombre, ' ', u.apellido) AS maestro
+        FROM grupo_materias gm
+        JOIN materias m ON m.id = gm.materia_id
+        JOIN usuarios u ON u.id = gm.maestro_id
+        WHERE gm.grupo_id = ?
+        $orden");
+    $st->execute([$grupoId]);
+    $horario = $st->fetchAll();
 }
 
-$alumnos = $pdo->query("SELECT u.id, u.nombre, u.apellido, a.matricula FROM usuarios u JOIN alumnos a ON u.id = a.id WHERE u.rol = 'alumno' ORDER BY u.nombre")->fetchAll();
+// Agrupar por día para la tabla
+$porDia = [];
+foreach ($horario as $h) $porDia[$h['dia']][] = $h;
+
+layout_start('Horarios', 'horarios', [
+    'subtitle' => 'Horario semanal por alumno o por grupo',
+    'actions'  => $titulo ? '<button type="button" class="btn btn-secondary" data-print>' . icon('printer') . 'Imprimir</button>' : '',
+]);
 ?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Horario de Alumno</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Segoe UI', sans-serif; background: #f5f5f5; }
-        .dashboard { display: flex; min-height: 100vh; }
-        .sidebar { width: 280px; background: white; border-right: 1px solid #e0e0e0; position: fixed; height: 100vh; }
-        .sidebar-header { padding: 24px; text-align: center; border-bottom: 1px solid #e0e0e0; }
-        .logo-img { height: 50px; width: auto; margin-bottom: 10px; }
-        .sidebar-header h2 { color: #2c5f2d; font-size: 1.25rem; }
-        .sidebar-nav { padding: 16px 12px; }
-        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #404040; text-decoration: none; border-radius: 8px; }
-        .nav-item:hover { background: #f5f5f5; }
-        .nav-item.active { background: #e8f5e9; color: #2c5f2d; }
-        .sidebar-footer { padding: 16px; border-top: 1px solid #e0e0e0; position: absolute; bottom: 0; width: 100%; }
-        .user-info { display: flex; align-items: center; gap: 12px; }
-        .user-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
-        .main-content { margin-left: 280px; padding: 24px; }
-        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px; }
-        .form-group { margin-bottom: 16px; }
-        .form-group select { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 8px; }
-        .horario-table { width: 100%; border-collapse: collapse; }
-        .horario-table th, .horario-table td { padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0; }
-        .horario-table th { background: #2c5f2d; color: white; }
-        @media (max-width: 768px) { .sidebar { width: 80px; } .sidebar-header h2, .sidebar-header p, .sidebar-nav span:last-child, .user-info div { display: none; } .logo-img { display: none; } .main-content { margin-left: 80px; } }
-    </style>
-</head>
-<body>
-<div class="dashboard">
-    <aside class="sidebar"><?php include 'sidebar.php'; ?></aside>
-    <main class="main-content">
-        <div class="card">
-            <h3>📅 Ver Horario de Alumno</h3>
-            <form method="GET">
-                <div class="form-group">
-                    <select name="id" onchange="this.form.submit()">
-                        <option value="">-- Seleccionar Alumno --</option>
-                        <?php foreach($alumnos as $a): ?>
-                            <option value="<?php echo $a['id']; ?>" <?php echo $alumno_id == $a['id'] ? 'selected' : ''; ?>>
-                                <?php echo $a['nombre'] . ' ' . $a['apellido']; ?> (<?php echo $a['matricula']; ?>)
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
+<section class="card no-print">
+    <div class="card-body">
+        <div class="form-grid">
+            <form method="get" class="field">
+                <label for="sel_alumno">Horario de un alumno</label>
+                <select class="select" id="sel_alumno" name="id" data-autosubmit>
+                    <option value="">Selecciona un alumno</option>
+                    <?php foreach ($alumnos as $a): ?>
+                        <option value="<?= (int)$a['id'] ?>" <?= $alumnoId === (int)$a['id'] ? 'selected' : '' ?>><?= e($a['apellido'] . ' ' . $a['nombre'] . ' (' . $a['matricula'] . ')') ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <noscript><button class="btn btn-secondary btn-sm">Ver</button></noscript>
+            </form>
+            <form method="get" class="field">
+                <label for="sel_grupo">Horario de un grupo</label>
+                <select class="select" id="sel_grupo" name="grupo" data-autosubmit>
+                    <option value="">Selecciona un grupo</option>
+                    <?php foreach ($grupos as $g): ?>
+                        <option value="<?= (int)$g['id'] ?>" <?= $grupoId === (int)$g['id'] ? 'selected' : '' ?>><?= e($g['nombre'] . ' (' . ($g['grado'] ?? '') . ')') ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <noscript><button class="btn btn-secondary btn-sm">Ver</button></noscript>
             </form>
         </div>
-        
-        <?php if($alumno_id && !empty($horario)): ?>
-        <div class="card">
-            <h3>📅 Horario de Clases</h3>
-            <table class="horario-table">
-                <thead>
-                    <tr><th>Materia</th><th>Maestro</th><th>Día</th><th>Horario</th><th>Salón</th></thead>
+    </div>
+</section>
+
+<?php if ($titulo): ?>
+<section class="card">
+    <div class="card-header">
+        <div><h2><?= icon('calendar') ?> Horario de <?= e($titulo) ?></h2><p><?= e($sub) ?></p></div>
+        <span class="muted small"><?= count($horario) ?> sesión(es) por semana</span>
+    </div>
+    <?php if (!$horario): ?>
+        <div class="empty"><?= icon('calendar') ?><h3>Sin clases asignadas</h3>
+            <p><?= $alumnoId ? 'El alumno no tiene materias inscritas con horario.' : 'El grupo no tiene materias asignadas.' ?></p></div>
+    <?php else: ?>
+        <div class="table-wrap">
+            <table class="table">
+                <thead><tr><th>Día</th><th>Hora</th><th>Materia</th><th>Maestro</th><th>Salón</th></tr></thead>
                 <tbody>
-                    <?php foreach($horario as $h): ?>
+                <?php foreach ($porDia as $dia => $filas): foreach ($filas as $i => $h): ?>
                     <tr>
-                        <td><?php echo $h['materia']; ?></td>
-                        <td><?php echo $h['maestro']; ?></td>
-                        <td><?php echo $h['dia']; ?></td>
-                        <td><?php echo substr($h['hora_inicio'], 0, 5) . ' - ' . substr($h['hora_fin'], 0, 5); ?></td>
-                        <td><?php echo $h['salon'] ?? '---'; ?></td>
+                        <?php if ($i === 0): ?><td rowspan="<?= count($filas) ?>"><strong><?= e($dia) ?></strong></td><?php endif; ?>
+                        <td class="nowrap"><?= e(substr((string)$h['hora_inicio'], 0, 5) . ' - ' . substr((string)$h['hora_fin'], 0, 5)) ?></td>
+                        <td><?= e($h['materia']) ?> <span class="muted small"><?= e($h['clave']) ?></span></td>
+                        <td><?= e($h['maestro']) ?></td>
+                        <td><?= e($h['salon'] ?: '—') ?></td>
                     </tr>
-                    <?php endforeach; ?>
+                <?php endforeach; endforeach; ?>
                 </tbody>
             </table>
         </div>
-        <?php elseif($alumno_id): ?>
-            <div class="card"><p>⚠️ Este alumno no tiene materias inscritas.</p></div>
-        <?php endif; ?>
-    </main>
-</div>
-</body>
-</html>
+    <?php endif; ?>
+    <?php if ($sinHorario): ?>
+        <div class="card-body">
+            <div class="alert alert-warning"><?= icon('alert-triangle') ?><div>
+                Materias inscritas sin horario en su grupo:
+                <?= e(implode(', ', array_map(fn($s) => $s['nombre'] . ' (' . $s['grupo'] . ')', $sinHorario))) ?>.
+                Revísalas en <a href="<?= e(base_url('admin/inscribir_alumnos.php?alumno=' . (int)$alumnoId)) ?>">Inscripciones</a>.
+            </div></div>
+        </div>
+    <?php endif; ?>
+</section>
+<?php else: ?>
+    <div class="empty"><?= icon('calendar') ?><h3>Selecciona un alumno o un grupo</h3><p>Verás su horario semanal listo para imprimir.</p></div>
+<?php endif; ?>
+<?php layout_end(); ?>

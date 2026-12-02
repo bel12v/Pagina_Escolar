@@ -1,0 +1,24 @@
+/* Módulo de reinscripciones (alumno y administración) */
+.nota-baja { color: var(--danger-700); font-weight: 600; }
+.stat-value.stat-text { font-size: 1.05rem; }
+.ri-grupo { padding-bottom: 0; }
+.ri-grupo-titulo { flex: 1; display: flex; align-items: center; gap: 8px; font-size: 1rem; }
+.ri-resumen { justify-content: space-between; align-items: center; }
+.table input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--brand-600); cursor: pointer; }
+.ri-total { font-size: 1.125rem; font-weight: 700; }
+
+/* Recibo */
+.receipt-page { padding: 24px 16px 48px; }
+.receipt-toolbar { max-width: 760px; margin: 0 auto 16px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+.receipt-section { margin-top: 20px; }
+.receipt-section h3 { font-size: .8125rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-muted); margin-bottom: 8px; }
+.receipt-meta { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 20px; }
+.receipt-note { margin-top: 20px; font-size: 12.5px; color: var(--text-muted); border-top: 1px dashed var(--border); padding-top: 12px; }
+@media print {
+    .receipt-page { padding: 0; }
+    .receipt-stamp { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .receipt-total { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+.ri-col-check { width: 44px; }
+.receipt-title { font-size: 1.125rem; margin-top: 12px; color: var(--brand-700); }
+.ri-cupo { width: 84px; }
